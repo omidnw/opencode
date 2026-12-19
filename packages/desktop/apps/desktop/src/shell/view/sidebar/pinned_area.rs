@@ -10,6 +10,7 @@ use super::*;
 use crate::popup::{self, Item, Menu, MenuButton as _};
 use crate::session_menu::{Spot, Target, preferences};
 use opencode_ui::virtual_key::with_prefixed_key;
+use crate::shell::navigation::pin_drag;
 use crate::tabs::pins::{self, HiddenMark, PinColor, PinGroup, PinItem, PinRef};
 use opencode_i18n::t;
 use session_view::style::{DOT, DOT_BADGE, Dot, dot_color, status_dot};
@@ -69,13 +70,12 @@ fn hidden_dot(p: &Pal, mark: HiddenMark) -> El {
 pub(crate) const SHORTCUT_LIMIT: usize = 9;
 
 fn is_pin_visible(s: &App, r: &PinRef) -> bool {
-    !crate::servers::registry::is_hidden(s, &r.server)
-        && !crate::plugin_host::services::session::owners::is_hidden(s, &r.session_id)
+    pins::ref_visible(s, r)
 }
 
-/// Allocation-free check matching [`pins::visible_items`]: whether any pinned item belongs to a
-/// non-hidden server and is not hidden by a session owner (subscribes to `PINS` and server
-/// visibility identically).
+/// Allocation-free check matching [`pins::visible_items`]: whether any pinned item passes server
+/// and session-owner visibility, including Project View's optional server filter (subscribes to
+/// `PINS` and server visibility identically).
 pub(crate) fn has_visible_items(s: &App) -> bool {
     pins::state(s).doc.items.iter().any(|item| match item {
         PinItem::Session(r) => is_pin_visible(s, r),
@@ -198,7 +198,7 @@ pub(crate) fn vertical_with_nav(s: &App, p: &Pal, divider: bool, nav_order: &[&s
     if !has_visible_items(s) {
         return None;
     }
-    let items = pins::visible_items(s);
+    let items = crate::shell::navigation::project_sort::lift_pin_items(s, pins::visible_items(s));
     // Keep enclosing `sidebar-list` subscribed to async project-icon loads even on per-row hits.
     let _ = &*s.appearance_state.icons;
     let menus = s.kernel.slots.get(&crate::session_menu::MENUS);
@@ -254,7 +254,7 @@ pub(crate) fn horizontal(s: &App, p: &Pal) -> Option<El> {
     if !has_visible_items(s) {
         return None;
     }
-    let items = pins::visible_items(s);
+    let items = crate::shell::navigation::project_sort::lift_pin_items(s, pins::visible_items(s));
     let show_hints = crate::tab_hints::shown(s);
     let owned = show_hints.then(|| owned_shortcut_uids(s));
     let mut shortcuts = [""; SHORTCUT_LIMIT];
@@ -322,6 +322,8 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
     let has_draft = super::pins::session_has_draft(s, &r.server, &r.session_id, d.active);
     let editing_field = crate::session_menu_view::field(s, p, &target, UI_MED);
     let row_key = format!("pin-{rkey}");
+    let drag_uid = r.uid();
+    let press_uid = drag_uid.clone();
     let panel_controls =
         d.active && !s.narrow() && s.nav_surface() == crate::tabs::actions::NavSurface::Tabs;
     let build_row = |editing: Option<El>| {
@@ -360,6 +362,9 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
             .hover(if highlighted || marked { Color::TRANSPARENT } else { p.hover })
             .hover_motion(INSTANT, INSTANT)
             .on_press(move |s: &mut App, tx: &mut Tx| {
+                if pin_drag::take_press(s, pin_drag::PinScope::Strip, &press_uid) {
+                    return;
+                }
                 if super::selection::handle_press(s, &sel_press, tx) {
                     return;
                 }
@@ -393,6 +398,15 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
     let project_key = d.project.map(|pr| {
         (pr.id.as_str(), pr.name.as_str(), pr.directory.as_str(), pr.icon.source(&pr.id), pr.icon.color.as_str())
     });
+    let scope = pin_drag::PinScope::Strip;
+    let drag = s.kernel.slots.get(&pin_drag::PIN_DRAG);
+    let (drag_offset, drag_lifted) = (drag.offset(scope, &drag_uid), drag.lifted(scope, &drag_uid));
+    let drop_line = pin_drag::drop_line(s, scope, &drag_uid).filter(|_| pin_drag::show_drop_indicator(s));
+    let drop_tag = match drop_line {
+        Some(pin_drag::DropLine::Before) => 1u8,
+        Some(pin_drag::DropLine::After) => 2u8,
+        None => 0u8,
+    };
     let mut h = DefaultHasher::new();
     (
         (ctx.pal_key, ctx.icons_ver, ctx.scale_bits, ctx.locale_id),
@@ -410,9 +424,19 @@ fn vertical_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], ctx: Verti
             ctx.show_hints,
         ),
         (d.title.as_str(), project_key),
+        (drag_offset.to_bits(), drag_lifted, drop_tag),
     )
         .hash(&mut h);
-    rune::memo(row_key.as_str(), h.finish(), || build_row(None))
+    let item = pin_drag::attach_drag(rune::memo(row_key.as_str(), h.finish(), || build_row(None)), scope, &drag_uid, drag_offset, drag_lifted);
+    if let Some(line) = drop_line {
+        let y = match line {
+            pin_drag::DropLine::Before => -1.0,
+            pin_drag::DropLine::After => 27.0,
+        };
+        item.child(el().key("pin-drop-line").absolute(0.0, y).w_full().h(2.0).radius(1.0).fill(p.bg_accent).a11y_hidden())
+    } else {
+        item
+    }
 }
 
 fn horizontal_session(s: &App, p: &Pal, r: &PinRef, nav_order: &[&str], show_hints: bool) -> El {

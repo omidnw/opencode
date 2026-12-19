@@ -10,13 +10,14 @@ pub mod layout_editor;
 pub mod list;
 pub mod model;
 pub(crate) mod pin_drag;
+pub(crate) mod project_sort;
+pub(crate) mod project_view;
 pub(crate) mod row;
 pub(crate) mod row_actions;
 pub mod source;
 pub(crate) mod subagents;
 pub mod tabs;
 pub mod view_model;
-
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -49,6 +50,7 @@ struct NavInputStamp {
     settings: CellVer,
     checkout: CellVer,
     project_closed: CellVer,
+    project_state: CellVer,
     new_nav: CellVer,
     pins: CellVer,
     sections: CellVer,
@@ -141,6 +143,7 @@ pub(crate) enum DeferredFocus {
 #[derive(Default)]
 pub struct NavState {
     pub collapsed: model::Shared<HashSet<String>>,
+    pub expanded_projects: model::Shared<HashSet<String>>,
     pub subagents: Vec<(String, model::SubagentView)>,
     pub layout_editor: Option<RowLayout>,
     pub(crate) reply_prune_stamp: std::cell::Cell<Option<ReplyPruneStamp>>,
@@ -297,6 +300,8 @@ fn section_rc_bytes(sec: &Rc<model::Section>, seen_bytes: &mut HashSet<usize>) -
             model::SectionHeading::User { id, name } => id.capacity().saturating_add(name.capacity()),
             model::SectionHeading::Status(_)
             | model::SectionHeading::Date(_)
+            | model::SectionHeading::Projects
+            | model::SectionHeading::ProjectGroup { .. }
             | model::SectionHeading::Running
             | model::SectionHeading::Archived => 0,
         });
@@ -317,6 +322,8 @@ fn section_rc_bytes(sec: &Rc<model::Section>, seen_bytes: &mut HashSet<usize>) -
                     total = total.saturating_add(m.parent_key.capacity()).saturating_add(m.parent_uid.capacity());
                 }
             }
+            model::Row::More(m) => total = total.saturating_add(m.uid.capacity()).saturating_add(m.key.capacity()),
+            model::Row::Heading(h) => total = total.saturating_add(h.uid.capacity()).saturating_add(h.label.capacity()),
         }
     }
     total
@@ -333,6 +340,7 @@ impl NavState {
             .try_borrow()
             .map_or(0, |cache| cache.estimated_bytes(seen_bytes))
             .saturating_add(collapsed_rc_bytes(self.collapsed.as_rc(), seen_bytes))
+            .saturating_add(collapsed_rc_bytes(self.expanded_projects.as_rc(), seen_bytes))
             .saturating_add(self.subagents.capacity().saturating_mul(size_of::<(String, model::SubagentView)>()));
         for (k, _) in &self.subagents {
             total = total.saturating_add(k.capacity());
@@ -352,6 +360,8 @@ impl NavState {
                     .saturating_add(input.selected.as_ref().map_or(0, String::capacity))
                     .saturating_add(source::nav_projects_rc_bytes(Some(&input.projects), seen_bytes))
                     .saturating_add(collapsed_rc_bytes(&input.collapsed, seen_bytes))
+                    .saturating_add(collapsed_rc_bytes(&input.expanded_projects, seen_bytes))
+                    .saturating_add(collapsed_rc_bytes(&input.closed_projects, seen_bytes))
                     .saturating_add(subagents_rc_bytes(&input.subagents, seen_bytes));
                 if seen_bytes.insert(Rc::as_ptr(input.sessions.as_rc()).cast::<()>().addr()) {
                     total = total.saturating_add(input.sessions.len().saturating_mul(size_of::<Rc<model::NavSession>>()));
@@ -435,6 +445,8 @@ impl Feature<App> for NewNavigationFeature {
         builder.register_slot(&NEW_NAV);
         builder.register_slot(&pin_drag::PIN_DRAG);
         builder.register_slot(&pin_drag::PIN_LIVE);
+        builder.register_slot(&project_view::PROJECT_DRAG);
+        builder.register_slot(&project_view::PROJECT_LIVE);
         builder.register_overlay(
             OverlayRegistration::<App>::new(layout_editor::OVERLAY_ID)
                 .with_render(crate::overlays::layer::ACTION_DIALOG, |s, cx| {
@@ -458,6 +470,7 @@ impl Feature<App> for NewNavigationFeature {
                 }
             }
             changed |= pin_drag::poll(s);
+            changed |= project_view::poll_drag(s);
             changed | archive::poll(s, now, tx)
         });
     }
@@ -635,6 +648,7 @@ pub(crate) fn read_cache_stamp(s: &App) -> NavCacheStamp {
             settings: tracked(&s.settings),
             checkout: tracked(s.checkout.tracked()),
             project_closed: tracked(&s.project_state.closed),
+            project_state: source::project_state_ver(s),
             new_nav: slot(s, &NEW_NAV),
             pins: slot(s, &crate::tabs::pins::PINS),
             sections: slot(s, &crate::tabs::sections::SECTIONS),

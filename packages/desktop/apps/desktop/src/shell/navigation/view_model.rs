@@ -8,10 +8,11 @@ mod sections;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-use opencode_feature_settings::new_navigation::{GroupBy, NavigationSettings};
+use opencode_feature_settings::new_navigation::{GroupBy, NavigationSettings, SidebarSort};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::nav_key_in;
+use super::project_sort;
 pub use super::model::*;
 pub use super::source::collect_input;
 
@@ -23,14 +24,14 @@ use sections::finish;
 enum Zone { Pinned, Archived, Active }
 
 #[derive(Clone)]
-struct SessionEntry {
-    idx: usize,
-    depth: usize,
-    subagents: Option<SubagentView>,
-    more: Vec<SubagentMore>,
+pub(super) struct SessionEntry {
+    pub(super) idx: usize,
+    pub(super) depth: usize,
+    pub(super) subagents: Option<SubagentView>,
+    pub(super) more: Vec<SubagentMore>,
 }
 
-enum SpecEntries {
+pub(super) enum SpecEntries {
     Drafts(Vec<DraftRow>),
     Sessions(Vec<SessionEntry>),
 }
@@ -41,16 +42,25 @@ impl SpecEntries {
     }
 }
 
-struct Spec {
-    id: String,
-    kind: SectionKind,
-    heading: Option<SectionHeading>,
-    entries: SpecEntries,
+pub(super) struct SpecPinned {
+    pub(super) entries: Vec<SessionEntry>,
+    pub(super) heading: String,
+    pub(super) next_heading: Option<String>,
+}
+
+pub(super) struct Spec {
+    pub(super) id: String,
+    pub(super) kind: SectionKind,
+    pub(super) heading: Option<SectionHeading>,
+    pub(super) entries: SpecEntries,
+    pub(super) collapsible: bool,
+    pub(super) more: Option<ProjectMoreRow>,
+    pub(super) pinned: Option<SpecPinned>,
 }
 
 impl Spec {
     fn sessions(id: impl Into<String>, kind: SectionKind, heading: Option<SectionHeading>, entries: Vec<SessionEntry>) -> Self {
-        Self { id: id.into(), kind, heading, entries: SpecEntries::Sessions(entries) }
+        Self { id: id.into(), kind, heading, entries: SpecEntries::Sessions(entries), collapsible: true, more: None, pinned: None }
     }
 }
 
@@ -221,8 +231,13 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
         }
     }
 
+    let (sort, lift_active) = (settings.sidebar_sort, settings.project_options.lift_active);
     let cmp_recent = |&a: &usize, &b: &usize| {
         let (sa, sb) = (&input.sessions[a], &input.sessions[b]);
+        if sort == SidebarSort::Running && lift_active {
+            let (aa, ab) = (project_sort::session_active(sort, sa), project_sort::session_active(sort, sb));
+            if aa != ab { return if aa { Ordering::Less } else { Ordering::Greater }; }
+        }
         sb.activity.cmp(&sa.activity).then_with(|| sa.key.cmp(&sb.key))
     };
     let cmp_started = |&a: &usize, &b: &usize| {
@@ -267,13 +282,16 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
         }
     }
 
-    let pinned_roots: Vec<usize> = input
+    let mut pinned_roots: Vec<usize> = input
         .pins
         .iter()
         .filter_map(|k| by_key.get(k.as_str()).copied().filter(|&idx| zones[idx] == Some(Zone::Pinned)))
         .collect();
-    let pinned_entries = flatten.flatten_roots(pinned_roots);
-    let archived_entries = build_entries(archived_list, &cmp_recent);
+    if settings.recent_list() && lift_active {
+        project_sort::lift_roots(sort, &mut pinned_roots, input);
+    }
+    let pinned_entries = flatten.flatten_roots(pinned_roots.clone());
+    let mut archived_entries = build_entries(archived_list, &cmp_recent);
 
     let draft_rows = build_draft_rows(&input.drafts);
 
@@ -286,12 +304,33 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
             body_sessions.push(idx);
         }
     }
-    let shelf_entries = build_entries(shelf_list, &cmp_started);
+    let mut shelf_entries = build_entries(shelf_list, &cmp_started);
 
     let mut specs = vec![
-        Spec { id: "drafts".into(), kind: SectionKind::Drafts, heading: None, entries: SpecEntries::Drafts(draft_rows) },
+        Spec { id: "drafts".into(), kind: SectionKind::Drafts, heading: None, entries: SpecEntries::Drafts(draft_rows), collapsible: true, more: None, pinned: None },
         Spec::sessions("pinned", SectionKind::Pinned, None, pinned_entries),
     ];
+
+    let mut pv_pinned_roots: Vec<usize> = Vec::new();
+    if settings.project_view() {
+        let opts = &settings.project_options;
+        let allowed = |server: &opencode_kit::servers::ServerKey| settings.project_server_allowed(server.as_str());
+        if let SpecEntries::Drafts(rows) = &mut specs[0].entries {
+            rows.retain(|d| allowed(&d.draft.server));
+        }
+        if let SpecEntries::Sessions(entries) = &mut specs[1].entries {
+            entries.retain(|e| allowed(&input.sessions[e.idx].server));
+            if opts.pinned_sessions_section {
+                entries.clear();
+            }
+        }
+        archived_entries.retain(|e| allowed(&input.sessions[e.idx].server));
+        shelf_entries.retain(|e| allowed(&input.sessions[e.idx].server));
+        body_sessions.retain(|&idx| allowed(&input.sessions[idx].server));
+        if opts.pinned_sessions_section {
+            pv_pinned_roots = pinned_roots.into_iter().filter(|&idx| allowed(&input.sessions[idx].server)).collect();
+        }
+    }
 
     // A person's own sections sit right under the pins, above the automatic ones; a session in one
     // shows only there.
@@ -312,6 +351,28 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
         }
     }
 
+    if settings.project_view() {
+        let shelved: Vec<usize> = shelf_entries
+            .iter()
+            .filter(|e| {
+                e.depth == 0
+                    && input.sessions[e.idx].project_id.as_deref().is_some_and(|pid| pid != "global")
+            })
+            .map(|e| e.idx)
+            .collect();
+        let build_recent = |list: Vec<usize>| build_entries(list, &cmp_recent);
+        let build_pinned = |list: Vec<usize>| flatten.flatten_roots(list);
+        specs.extend(super::project_view::tree_specs(
+            input,
+            body_sessions,
+            &shelved,
+            &pv_pinned_roots,
+            sort,
+            &settings.project_options,
+            &build_recent,
+            &build_pinned,
+        ));
+    } else {
     match settings.group_by.effective(input.servers.len()) {
         GroupBy::None => specs.push(Spec::sessions(
             "main",
@@ -429,6 +490,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
             }
         }
     }
+    }
 
     specs.push(Spec::sessions("archived", SectionKind::Archived, Some(SectionHeading::Archived), archived_entries));
     specs.push(Spec::sessions("working", SectionKind::Working, Some(SectionHeading::Running), shelf_entries));
@@ -453,7 +515,20 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
         .into_iter()
         .filter_map(|item| {
             let empty = item.entries.is_empty();
-            if empty && !matches!(item.heading, Some(SectionHeading::Project { shelf: Some(_), .. })) {
+            let keep_project_view = settings.project_view()
+                && matches!(
+                    item.heading,
+                    Some(
+                        SectionHeading::Project { .. }
+                            | SectionHeading::Server { .. }
+                            | SectionHeading::Projects
+                            | SectionHeading::ProjectGroup { .. }
+                    )
+                );
+            if empty
+                && !matches!(item.heading, Some(SectionHeading::Project { shelf: Some(_), .. }))
+                && !keep_project_view
+            {
                 return None;
             }
             let mut sec = finish(item, input, &requests, &status_of, &make_session_row);
@@ -474,7 +549,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings, prev: Option<&L
             order.push(r.uid().to_owned());
         }
     }
-    let empty = base_count == 0 && input.drafts.is_empty();
+    let empty = base_count == 0 && input.drafts.is_empty() && !settings.project_view();
     let shelf_idx = (!empty).then(|| sections.iter().position(|sec| sec.kind == SectionKind::Working)).flatten();
     let (lines_inline, lines_shelf) = if empty {
         let empty_lines: Rc<[NavLine]> = Rc::from([]);

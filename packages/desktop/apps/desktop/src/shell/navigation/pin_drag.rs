@@ -14,12 +14,13 @@ use std::cell::RefCell;
 
 use opencode_kernel::Slot;
 use opencode_kit::servers::ServerKey;
-use rune::{Drag, Phase, Tx};
+use rune::{Drag, El, Phase, Tx};
 use rustc_hash::FxHashMap;
 
-use super::view_model::{Row, SectionKind};
+use super::view_model::{Row, Section};
 use crate::App;
 use crate::tabs::pins::{self, PinRef};
+use crate::view::sidebar::row_motion::GLIDE;
 
 const MOUSE_SLOP: f32 = 4.0;
 const TOUCH_SLOP: f32 = 8.0;
@@ -29,10 +30,19 @@ const GAP: f32 = 2.0;
 pub(crate) static PIN_DRAG: Slot<PinDrag> = Slot::new();
 pub(crate) static PIN_LIVE: Slot<PinLive> = Slot::new();
 
-/// Where each pinned row last laid out, by uid, read when a drag lifts (no redraw on report).
+/// Which surface renders a pinned row: the strip below Automations, or a Project View project's
+/// Pinned heading. The same session can appear in both at once, so drag state stays per surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum PinScope {
+    #[default]
+    Strip,
+    Project,
+}
+
+/// Where each pinned row last laid out, by surface and uid, read when a drag lifts.
 #[derive(Default)]
 pub(crate) struct PinLive {
-    rects: RefCell<FxHashMap<String, [f32; 4]>>,
+    rects: RefCell<FxHashMap<(PinScope, String), [f32; 4]>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,24 +50,24 @@ pub(crate) enum PinDrag {
     #[default]
     Idle,
     /// Row `uid` is down and the pointer hasn't gone past the slop.
-    Pressed { uid: String, touch: bool },
+    Pressed { scope: PinScope, uid: String, touch: bool },
     /// Row `uid` follows the pointer: it started at `from` of `uids` (top and height of each in
     /// `slots`), is over slot `to`, `dy` from where it started.
-    Lifted { uid: String, uids: Vec<String>, slots: Vec<[f32; 2]>, from: usize, to: usize, dy: f32 },
+    Lifted { scope: PinScope, uid: String, uids: Vec<String>, slots: Vec<[f32; 2]>, from: usize, to: usize, dy: f32 },
     /// Let go after a drag: the press the release sends to row `uid` doesn't open it. Cleared by
     /// that press, or by `poll` on the next tick when no press arrives.
-    Dropped { uid: String },
+    Dropped { scope: PinScope, uid: String },
 }
 
 pub(crate) enum Event<'a> {
-    Down { uid: &'a str, touch: bool },
-    /// The pointer, `dx`/`dy` from the press; `rows` is the section's pinned rows now, each with
+    Down { scope: PinScope, uid: &'a str, touch: bool },
+    /// The pointer, `dx`/`dy` from the press; `rows` is the surface's pinned rows now, each with
     /// its top and height.
     Move { dx: f32, dy: f32, rows: &'a [(String, [f32; 2])] },
     /// The pointer let go, or the gesture was taken away (`cancelled`, Escape included).
     Up { cancelled: bool },
     /// Row `uid`'s press.
-    Press { uid: &'a str },
+    Press { scope: PinScope, uid: &'a str },
     /// `poll` clears an unconsumed drop on the next tick.
     Flush,
 }
@@ -73,14 +83,17 @@ pub(crate) enum Effect {
 }
 
 impl PinDrag {
-    pub fn lifted(&self, uid: &str) -> bool {
-        matches!(self, Self::Lifted { uid: u, .. } if u == uid)
+    pub fn lifted(&self, scope: PinScope, uid: &str) -> bool {
+        matches!(self, Self::Lifted { scope: s, uid: u, .. } if *s == scope && u == uid)
     }
 
     /// How far row `uid` sits from its place: the lifted row where the pointer has it, and a row
     /// between its place and the slot it's over one row toward its place.
-    pub fn offset(&self, uid: &str) -> f32 {
-        let Self::Lifted { uid: lifted, uids, slots, from, to, dy } = self else { return 0.0 };
+    pub fn offset(&self, scope: PinScope, uid: &str) -> f32 {
+        let Self::Lifted { scope: s, uid: lifted, uids, slots, from, to, dy } = self else { return 0.0 };
+        if *s != scope {
+            return 0.0;
+        }
         if uid == lifted {
             return *dy;
         }
@@ -97,22 +110,22 @@ impl PinDrag {
 
     pub fn step(&mut self, event: Event<'_>) -> Effect {
         match (std::mem::take(self), event) {
-            (_, Event::Down { uid, touch }) => {
-                *self = Self::Pressed { uid: uid.to_owned(), touch };
+            (_, Event::Down { scope, uid, touch }) => {
+                *self = Self::Pressed { scope, uid: uid.to_owned(), touch };
                 Effect::None
             }
-            (Self::Pressed { uid, touch }, Event::Move { dx, dy, rows }) => {
+            (Self::Pressed { scope, uid, touch }, Event::Move { dx, dy, rows }) => {
                 let from = rows.iter().position(|(u, _)| *u == uid);
                 let slop = if touch { TOUCH_SLOP } else { MOUSE_SLOP };
                 let Some(from) = from.filter(|_| rows.len() > 1 && dx.is_finite() && dy.is_finite() && dx.hypot(dy) >= slop) else {
-                    *self = Self::Pressed { uid, touch };
+                    *self = Self::Pressed { scope, uid, touch };
                     return Effect::None;
                 };
                 let (uids, slots) = rows.iter().cloned().unzip();
-                *self = Self::Lifted { uid, uids, slots, from, to: from, dy: 0.0 };
+                *self = Self::Lifted { scope, uid, uids, slots, from, to: from, dy: 0.0 };
                 self.step(Event::Move { dx, dy, rows })
             }
-            (Self::Lifted { uid, uids, slots, from, .. }, Event::Move { dy, .. }) => {
+            (Self::Lifted { scope, uid, uids, slots, from, .. }, Event::Move { dy, .. }) => {
                 let (first, last, own) = (slots[0], slots[slots.len() - 1], slots[from]);
                 let min_dy = first[0] - own[0];
                 let max_dy = ((last[0] + last[1]) - (own[0] + own[1])).max(min_dy);
@@ -122,16 +135,23 @@ impl PinDrag {
                     0.0
                 };
                 let center = own[0] + own[1] / 2.0 + dy;
-                let to = slots.iter().enumerate().filter(|&(i, s)| i != from && s[0] + s[1] / 2.0 < center).count();
-                *self = Self::Lifted { uid, uids, slots, from, to, dy };
+                let to = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, s)| {
+                        let mid = s[0] + s[1] / 2.0;
+                        i != from && (mid < center || (mid == center && i > from))
+                    })
+                    .count();
+                *self = Self::Lifted { scope, uid, uids, slots, from, to, dy };
                 Effect::Redraw
             }
-            (Self::Lifted { uid, mut uids, from, to, .. }, Event::Up { cancelled }) => {
+            (Self::Lifted { scope, uid, mut uids, from, to, .. }, Event::Up { cancelled }) => {
                 if cancelled {
                     *self = Self::Idle;
                     return Effect::Redraw;
                 }
-                *self = Self::Dropped { uid };
+                *self = Self::Dropped { scope, uid };
                 if from == to {
                     return Effect::Redraw;
                 }
@@ -140,8 +160,8 @@ impl PinDrag {
                 Effect::Reorder { uids }
             }
             (Self::Pressed { .. }, Event::Up { .. }) => Effect::None,
-            (Self::Dropped { uid }, Event::Press { uid: pressed }) => {
-                if uid == pressed { Effect::Swallow } else { Effect::None }
+            (Self::Dropped { scope, uid }, Event::Press { scope: press_scope, uid: pressed }) => {
+                if scope == press_scope && uid == pressed { Effect::Swallow } else { Effect::None }
             }
             (Self::Dropped { .. }, Event::Flush) => Effect::None,
             (state, _) => {
@@ -152,10 +172,8 @@ impl PinDrag {
     }
 }
 
-/// The Pinned section's top-level rows, in order, as uid and pin.
-fn pinned_rows(s: &App) -> Vec<(String, PinRef)> {
-    let (_, view) = super::cached_view(s);
-    let Some(sec) = view.sections.iter().find(|sec| sec.kind == SectionKind::Pinned) else { return Vec::new() };
+/// The top-level pinned rows of a section, in order, as uid and pin.
+fn pinned_rows_in(sec: &Section) -> Vec<(String, PinRef)> {
     sec.rows
         .iter()
         .filter_map(|r| match r {
@@ -167,35 +185,98 @@ fn pinned_rows(s: &App) -> Vec<(String, PinRef)> {
         .collect()
 }
 
+/// The pinned rows in the visible group holding `uid`: the Pinned strip's rows, or one project's
+/// Pinned rows inside Project View's expanded project.
+fn rows_for_uid(s: &App, scope: PinScope, uid: &str) -> Vec<(String, PinRef)> {
+    if scope == PinScope::Strip {
+        return super::project_sort::lifted_refs(s).into_iter().map(|r| (r.uid(), r)).collect();
+    }
+    let (_, view) = super::cached_view(s);
+    for sec in view.sections.iter() {
+        let rows = pinned_rows_in(sec);
+        if rows.iter().any(|(u, _)| u == uid) {
+            return rows;
+        }
+    }
+    Vec::new()
+}
+
+/// Whether drag insertion lines are shown: always outside Project View, where its option controls them.
+pub(crate) fn show_drop_indicator(s: &App) -> bool {
+    !s.settings.new_navigation.project_view() || s.settings.new_navigation.project_options.show_drop_indicator
+}
+
+/// Wraps a pinned row with its live layout report, drag handler, and follow/step-aside offset.
+pub(crate) fn attach_drag(row_el: El, scope: PinScope, uid: &str, offset: f32, lifted: bool) -> El {
+    let (rect_uid, drag_uid) = (uid.to_owned(), uid.to_owned());
+    let row_el = row_el
+        .on_layout_tx(move |s: &mut App, rect: [f32; 4], tx: &mut Tx| {
+            tx.live_only();
+            note_rect(s, scope, &rect_uid, rect);
+        })
+        .on_drag(move |s: &mut App, d: &mut Drag, tx: &mut Tx| on_drag(s, scope, &drag_uid, d, tx))
+        .offset(0.0, offset);
+    if lifted { row_el.raise().offset_motion(rune::Anim::INSTANT) } else { row_el.offset_motion(GLIDE) }
+}
+
 fn write_order(s: &mut App, order: Vec<PinRef>) {
     pins::update(s, |d| d.reorder(&order));
 }
 
-/// Pinned session `id`'s place among the Pinned section's rows, and how many there are.
-pub(crate) fn position(s: &App, server: &ServerKey, id: &str) -> Option<(usize, usize)> {
-    let rows = pinned_rows(s);
-    let at = rows.iter().position(|(_, r)| r.server == *server && r.session_id == id)?;
+/// Where the blue drop line sits relative to a pinned row during a pin drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropLine {
+    Before,
+    After,
+}
+
+/// The blue insertion line for pinned row `uid` on `scope` while another pinned row is being dragged.
+pub(crate) fn drop_line(s: &App, scope: PinScope, uid: &str) -> Option<DropLine> {
+    let PinDrag::Lifted { scope: lifted_scope, uid: lifted, uids, from, to, .. } = &*s.kernel.slots.get(&PIN_DRAG) else {
+        return None;
+    };
+    if *lifted_scope != scope || lifted == uid {
+        return None;
+    }
+    let others: Vec<&str> = uids.iter().map(String::as_str).enumerate().filter(|(i, _)| *i != *from).map(|(_, u)| u).collect();
+    let pos = others.iter().position(|u| *u == uid)?;
+    if pos == *to {
+        Some(DropLine::Before)
+    } else if *to == others.len() && pos + 1 == others.len() {
+        Some(DropLine::After)
+    } else {
+        None
+    }
+}
+
+/// Pinned session `id`'s place among its visible pinned group's rows, and how many there are.
+pub(crate) fn position(s: &App, scope: PinScope, server: &ServerKey, id: &str) -> Option<(usize, usize)> {
+    let uid = PinRef::new(server.clone(), id.to_owned()).uid();
+    let rows = rows_for_uid(s, scope, &uid);
+    let at = rows.iter().position(|(u, _)| *u == uid)?;
     Some((at, rows.len()))
 }
 
-/// Moves pinned session `id` one row up (`-1`) or down (`1`) (Move up / Move down).
-pub(crate) fn move_by(s: &mut App, server: &ServerKey, id: &str, delta: isize) {
-    let mut order: Vec<PinRef> = pinned_rows(s).into_iter().map(|(_, r)| r).collect();
+/// Moves pinned session `id` one row up (`-1`) or down (`1`) within its visible pinned group.
+pub(crate) fn move_by(s: &mut App, scope: PinScope, server: &ServerKey, id: &str, delta: isize) {
+    let uid = PinRef::new(server.clone(), id.to_owned()).uid();
+    let mut order: Vec<PinRef> = rows_for_uid(s, scope, &uid).into_iter().map(|(_, r)| r).collect();
     let Some(at) = order.iter().position(|r| r.server == *server && r.session_id == id) else { return };
     let Some(to) = at.checked_add_signed(delta).filter(|&to| to < order.len()) else { return };
     order.swap(at, to);
     write_order(s, order);
 }
 
-/// Records pinned row `uid`'s laid-out rect for the next lift.
-pub(crate) fn note_rect(s: &App, uid: &str, rect: [f32; 4]) {
+/// Records pinned row `uid`'s laid-out rect on `scope` for the next lift.
+pub(crate) fn note_rect(s: &App, scope: PinScope, uid: &str, rect: [f32; 4]) {
     if !rect.iter().all(|v| v.is_finite()) || matches!(s.kernel.slots.untracked(&PIN_DRAG), PinDrag::Lifted { .. }) {
         return;
     }
     let live = s.kernel.slots.untracked(&PIN_LIVE);
     let mut rects = live.rects.borrow_mut();
-    if rects.get(uid) != Some(&rect) {
-        rects.insert(uid.to_owned(), rect);
+    let key = (scope, uid.to_owned());
+    if rects.get(&key) != Some(&rect) {
+        rects.insert(key, rect);
     }
 }
 
@@ -204,12 +285,12 @@ pub(crate) fn dropped(s: &App) -> bool {
     matches!(s.kernel.slots.untracked(&PIN_DRAG), PinDrag::Dropped { .. })
 }
 
-/// Swallows the press that ends a drag on row `uid`.
-pub(crate) fn take_press(s: &mut App, uid: &str) -> bool {
+/// Swallows the press that ends a drag on row `uid` on `scope`.
+pub(crate) fn take_press(s: &mut App, scope: PinScope, uid: &str) -> bool {
     if s.kernel.slots.untracked(&PIN_DRAG) == &PinDrag::Idle {
         return false;
     }
-    s.kernel.slots.get_mut(&PIN_DRAG).step(Event::Press { uid }) == Effect::Swallow
+    s.kernel.slots.get_mut(&PIN_DRAG).step(Event::Press { scope, uid }) == Effect::Swallow
 }
 
 /// Clears `Dropped` on the next tick when no trailing press consumed it (for example a drag
@@ -223,7 +304,7 @@ pub(crate) fn poll(s: &mut App) -> bool {
 }
 
 /// A pinned row's `on_drag`.
-pub(crate) fn on_drag(s: &mut App, uid: &str, d: &mut Drag, tx: &mut Tx) {
+pub(crate) fn on_drag(s: &mut App, scope: PinScope, uid: &str, d: &mut Drag, tx: &mut Tx) {
     if tx.button() != rune::PointerButton::Primary {
         return;
     }
@@ -235,13 +316,13 @@ pub(crate) fn on_drag(s: &mut App, uid: &str, d: &mut Drag, tx: &mut Tx) {
                 return;
             }
             let touch = session_view::style::touch_controls();
-            s.kernel.slots.get_mut(&PIN_DRAG).step(Event::Down { uid, touch })
+            s.kernel.slots.get_mut(&PIN_DRAG).step(Event::Down { scope, uid, touch })
         }
         Phase::Move => {
             if matches!(s.kernel.slots.untracked(&PIN_DRAG), PinDrag::Idle | PinDrag::Dropped { .. }) {
                 return;
             }
-            let rows = lift_rows(s);
+            let rows = lift_rows(s, scope, uid);
             s.kernel.slots.get_mut(&PIN_DRAG).step(Event::Move { dx: d.dx, dy: d.dy, rows: &rows })
         }
         Phase::Up => s.kernel.slots.get_mut(&PIN_DRAG).step(Event::Up { cancelled: d.cancelled() }),
@@ -249,7 +330,7 @@ pub(crate) fn on_drag(s: &mut App, uid: &str, d: &mut Drag, tx: &mut Tx) {
     match effect {
         Effect::Redraw => tx.animated(),
         Effect::Reorder { uids } => {
-            let mut by_uid: FxHashMap<String, PinRef> = pinned_rows(s).into_iter().collect();
+            let mut by_uid: FxHashMap<String, PinRef> = rows_for_uid(s, scope, uid).into_iter().collect();
             let order: Vec<PinRef> = uids.iter().filter_map(|u| by_uid.remove(u)).collect();
             tx.animated();
             write_order(s, order);
@@ -263,16 +344,17 @@ pub(crate) fn on_drag(s: &mut App, uid: &str, d: &mut Drag, tx: &mut Tx) {
     }
 }
 
-/// The pinned rows with their tops and heights, from their last layout; while lifted the slots
-/// the lift took are used instead, so this only reads layout before the lift.
-fn lift_rows(s: &App) -> Vec<(String, [f32; 2])> {
+/// The visible pinned group's rows with their tops and heights, from their last layout; while
+/// lifted the slots the lift took are used instead, so this only reads layout before the lift.
+fn lift_rows(s: &App, scope: PinScope, uid: &str) -> Vec<(String, [f32; 2])> {
     if matches!(s.kernel.slots.untracked(&PIN_DRAG), PinDrag::Lifted { .. }) {
         return Vec::new();
     }
-    let rows = pinned_rows(s);
+    let rows = rows_for_uid(s, scope, uid);
     let live = s.kernel.slots.untracked(&PIN_LIVE);
     let mut rects = live.rects.borrow_mut();
-    rects.retain(|uid, _| rows.iter().any(|(u, _)| u == uid));
-    let out: Vec<(String, [f32; 2])> = rows.into_iter().filter_map(|(uid, _)| rects.get(&uid).map(|r| (uid, [r[1], r[3]]))).collect();
+    rects.retain(|(row_scope, row_uid), _| *row_scope != scope || rows.iter().any(|(u, _)| u == row_uid));
+    let out: Vec<(String, [f32; 2])> =
+        rows.into_iter().filter_map(|(row_uid, _)| rects.get(&(scope, row_uid.clone())).map(|r| (row_uid, [r[1], r[3]]))).collect();
     out
 }

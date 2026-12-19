@@ -14,11 +14,83 @@ named_enum! {
 }
 
 named_enum! {
-    /// How the Sidebar orders its sessions: Recent lists every session, newest first, under the
-    /// List options; Manual lists the open tabs in the order a person drags them into.
+    /// What the Sidebar's Recent/Running list shows: the flat session list, or projects with their sessions.
+    SidebarView {
+        List => "list", "rune.navigation.view.list",
+        Projects => "projects", "rune.navigation.view.projects",
+    } default List
+}
+
+/// Sidebar's Recent/Running/Project View display options; other Sidebar layouts ignore them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectViewOptions {
+    pub pinned_projects_section: bool,
+    pub pinned_sessions_section: bool,
+    /// Root sessions shown per project; `0` shows all.
+    pub sessions_per_project: usize,
+    /// `None` shows every server; `Some(key)` limits Project View to one server.
+    pub server_filter: Option<String>,
+    /// Show the blue drop-insertion line while dragging projects or pinned sessions.
+    pub show_drop_indicator: bool,
+    /// Show pinned sessions in the sidebar strip below Automations in Sidebar Recent/Running.
+    pub show_pinned_under_automations: bool,
+    /// Temporarily lift projects/sessions with attention or running status in Recent/Running sort.
+    pub lift_active: bool,
+}
+
+impl Default for ProjectViewOptions {
+    fn default() -> Self {
+        Self {
+            pinned_projects_section: false,
+            pinned_sessions_section: false,
+            sessions_per_project: 5,
+            server_filter: None,
+            show_drop_indicator: true,
+            show_pinned_under_automations: true,
+            lift_active: true,
+        }
+    }
+}
+
+impl ProjectViewOptions {
+    fn to_json(&self) -> Value {
+        json!({
+            "pinnedProjectsSection": self.pinned_projects_section,
+            "pinnedSessionsSection": self.pinned_sessions_section,
+            "sessionsPerProject": self.sessions_per_project,
+            "serverFilter": self.server_filter,
+            "showDropIndicator": self.show_drop_indicator,
+            "showPinnedUnderAutomations": self.show_pinned_under_automations,
+            "liftActive": self.lift_active,
+        })
+    }
+
+    fn from_json(v: &Value) -> Self {
+        let d = Self::default();
+        if !v.is_object() {
+            return d;
+        }
+        let sessions = v["sessionsPerProject"].as_u64().map(|n| n.min(999) as usize).unwrap_or(d.sessions_per_project);
+        let server_filter = v["serverFilter"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        Self {
+            pinned_projects_section: v["pinnedProjectsSection"].as_bool().unwrap_or(false),
+            pinned_sessions_section: v["pinnedSessionsSection"].as_bool().unwrap_or(false),
+            sessions_per_project: sessions,
+            server_filter,
+            show_drop_indicator: v["showDropIndicator"].as_bool().unwrap_or(d.show_drop_indicator),
+            show_pinned_under_automations: v["showPinnedUnderAutomations"].as_bool().unwrap_or(d.show_pinned_under_automations),
+            lift_active: v["liftActive"].as_bool().unwrap_or(d.lift_active),
+        }
+    }
+}
+
+named_enum! {
+    /// How the Sidebar orders its sessions: Recent lists every session, newest first; Manual lists
+    /// the open tabs in the order a person drags them into; Running lifts running work first.
     SidebarSort {
         Recent => "recent", "rune.navigation.sort.recent",
         Manual => "manual", "rune.navigation.sort.manual",
+        Running => "running", "rune.navigation.sort.running",
     } default Recent
 }
 
@@ -126,6 +198,10 @@ pub struct NavigationSettings {
     /// Archived sessions and the running shelf are always off: the menu doesn't offer them.
     pub archived: bool,
     pub running_at_bottom: bool,
+    /// The Sidebar's Recent list view: flat sessions or projects with their sessions.
+    pub sidebar_view: SidebarView,
+    /// Project View's pinned-section, session-limit and server-filter options.
+    pub project_options: ProjectViewOptions,
 }
 
 /// Desktop defaults to Tabs, matching `TabLayout::Horizontal`; the Sidebar defaults to Recent.
@@ -146,19 +222,31 @@ impl Default for NavigationSettings {
             subagents: false,
             archived: false,
             running_at_bottom: false,
+            sidebar_view: SidebarView::List,
+            project_options: ProjectViewOptions::default(),
         }
     }
 }
 
 impl NavigationSettings {
-    /// The Sidebar sorted by Recent: every session, with the List options.
+    /// The Sidebar ordered as a session list: Recent or Running, with the List options.
     pub fn recent_list(&self) -> bool {
-        self.mode == NavMode::Sessions && self.sidebar_sort == SidebarSort::Recent
+        self.mode == NavMode::Sessions && self.sidebar_sort != SidebarSort::Manual
     }
 
     /// The Sidebar sorted by Manual: the open tabs down the side, in their sections.
     pub fn manual_list(&self) -> bool {
         self.mode == NavMode::Sessions && self.sidebar_sort == SidebarSort::Manual
+    }
+
+    /// Project View is an opt-in view of the Sidebar's flat Recent list.
+    pub fn project_view(&self) -> bool {
+        self.recent_list() && self.sidebar_view == SidebarView::Projects
+    }
+
+    /// Whether `server` passes Project View's optional per-server filter.
+    pub fn project_server_allowed(&self, server: &str) -> bool {
+        self.project_options.server_filter.as_deref().is_none_or(|only| only == server)
     }
 
     /// Running sessions move to the tray pinned to the bottom of the sidebar. Off: under Group by
@@ -213,6 +301,8 @@ impl NavigationSettings {
             "rowActions": actions,
             "hideAction": self.hide_action.name(),
             "subagents": self.subagents,
+            "sidebarView": self.sidebar_view.name(),
+            "projectView": self.project_options.to_json(),
         });
         if let Some(layout) = &self.row_layout {
             obj["rowLayout"] = layout.to_json();
@@ -233,9 +323,24 @@ impl NavigationSettings {
             .unwrap_or(d.row_actions);
         // Side tabs were Tabs at the side; they're now the Sidebar sorted by Manual.
         let side_tabs = v["mode"].as_str() == Some("tabs") && v["tabPosition"].as_str() == Some("side");
+        // Builds before the Sidebar view option persisted `projectView` as a mode; treat it as
+        // the Sidebar's Recent list with Project View selected.
+        let legacy_project_view = v["mode"].as_str() == Some("projectView");
         Self {
-            mode: if side_tabs { NavMode::Sessions } else { NavMode::parse(v["mode"].as_str()) },
-            sidebar_sort: if side_tabs { SidebarSort::Manual } else { SidebarSort::parse(v["sidebarSort"].as_str()) },
+            mode: if side_tabs || legacy_project_view { NavMode::Sessions } else { NavMode::parse(v["mode"].as_str()) },
+            sidebar_sort: if side_tabs {
+                SidebarSort::Manual
+            } else if legacy_project_view {
+                SidebarSort::Recent
+            } else {
+                SidebarSort::parse(v["sidebarSort"].as_str())
+            },
+            sidebar_view: if legacy_project_view {
+                SidebarView::Projects
+            } else {
+                SidebarView::parse(v["sidebarView"].as_str())
+            },
+            project_options: ProjectViewOptions::from_json(&v["projectView"]),
             group_by: GroupBy::parse(v["groupBy"].as_str()),
             manual_group_by: ManualGroupBy::parse(v["manualGroupBy"].as_str()),
             row_details: RowDetails::parse(v["rowDetails"].as_str()),

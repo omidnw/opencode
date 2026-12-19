@@ -1,7 +1,7 @@
 //! Canonical data types for New navigation's Sessions list
 //! (`packages/app/src/shell/navigation/model.ts`, `opencode#67793`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
@@ -219,7 +219,14 @@ pub struct ViewInput {
     pub now: i64,
     pub servers: SharedSlice<NavServer>,
     pub projects: Rc<[NavProject]>,
+    pub closed_projects: Rc<HashSet<String>>,
+    /// Per-server project ids in `sidebar.organize.order` (native project ordering).
+    pub project_order: Rc<BTreeMap<String, Vec<String>>>,
+    /// Per-server pinned project ids in `sidebar.organize.pinned`.
+    pub project_pinned: Rc<BTreeMap<String, Vec<String>>>,
     pub collapsed: Rc<HashSet<String>>,
+    /// Project View's Show more projects (by scoped `server\0project` key), in memory like folds.
+    pub expanded_projects: Rc<HashSet<String>>,
     pub subagents: Rc<HashMap<String, SubagentView>>,
     pub user_sections: Rc<[UserSection]>,
 }
@@ -240,7 +247,11 @@ impl ViewInput {
             && (self.pins.ptr_eq(&other.pins) || self.pins == other.pins)
             && (self.drafts.ptr_eq(&other.drafts) || self.drafts == other.drafts)
             && (self.servers.ptr_eq(&other.servers) || self.servers == other.servers)
+            && rc_eq(&self.closed_projects, &other.closed_projects)
+            && rc_eq(&self.project_order, &other.project_order)
+            && rc_eq(&self.project_pinned, &other.project_pinned)
             && rc_eq(&self.collapsed, &other.collapsed)
+            && rc_eq(&self.expanded_projects, &other.expanded_projects)
             && rc_eq(&self.subagents, &other.subagents)
             && (Rc::ptr_eq(&self.user_sections, &other.user_sections) || self.user_sections == other.user_sections)
             && (self.sessions.ptr_eq(&other.sessions)
@@ -300,6 +311,10 @@ pub enum SectionHeading {
     Date(DateSection),
     Project { server: Option<ServerKey>, project_id: Option<String>, name: String, shelf: Option<RunningLink> },
     Server { name: String },
+    /// Project View's static Projects heading with its Add project action.
+    Projects,
+    /// Project View's optional Pinned / Projects group headings (when pinned projects are split out).
+    ProjectGroup { pinned: bool, count: usize },
     /// A person's own section (`tabs::sections`), drawn with side tabs' header.
     User { id: String, name: String },
     Running,
@@ -424,15 +439,41 @@ pub struct DraftRow {
     pub draft: NavDraft,
 }
 
+/// Project View's Show more / Show less control after a project's compact session list.
+#[derive(Clone, Debug)]
+pub struct ProjectMoreRow {
+    pub uid: String,
+    /// Scoped `server\0project` key for the in-memory Show more state.
+    pub key: String,
+    pub expanded: bool,
+    /// Sessions hidden behind the current per-project limit.
+    pub remaining: usize,
+}
+
+/// Project View's nested Pinned / Sessions heading row inside an expanded project.
+#[derive(Clone, Debug)]
+pub struct ProjectHeadingRow {
+    pub uid: String,
+    pub label: String,
+    pub count: usize,
+}
+
 #[derive(Clone, Debug)]
 pub enum Row {
     Draft(DraftRow),
     Session(SessionRow),
+    More(ProjectMoreRow),
+    Heading(ProjectHeadingRow),
 }
 
 impl Row {
     pub fn uid(&self) -> &str {
-        match self { Self::Draft(d) => &d.uid, Self::Session(s) => s.uid() }
+        match self {
+            Self::Draft(d) => &d.uid,
+            Self::Session(s) => s.uid(),
+            Self::More(m) => &m.uid,
+            Self::Heading(h) => &h.uid,
+        }
     }
 
     /// Key matched against `ViewInput::selected` at render time so selection switches reuse
@@ -441,17 +482,26 @@ impl Row {
         match self {
             Self::Draft(d) => d.draft.key.as_ref(),
             Self::Session(s) => s.session.key.as_ref(),
+            Self::More(m) => &m.uid,
+            Self::Heading(h) => &h.uid,
         }
     }
 
     pub fn vkey(&self, sec_id: &str) -> String {
-        match self { Self::Draft(d) => d.vkey.clone(), Self::Session(s) => s.vkey(sec_id) }
+        match self {
+            Self::Draft(d) => d.vkey.clone(),
+            Self::Session(s) => s.vkey(sec_id),
+            Self::More(m) => format!("nav-vmore-{}", m.uid),
+            Self::Heading(h) => format!("nav-vhead-{}", h.uid),
+        }
     }
 
     /// Emits this row's virtual key via a stack buffer to avoid per-row heap allocations.
     pub fn emit_vkey(&self, sec_id: &str, emit: &mut dyn FnMut(&str)) {
         match self {
             Self::Draft(d) => emit(&d.vkey),
+            Self::More(m) => emit(&format!("nav-vmore-{}", m.uid)),
+            Self::Heading(h) => emit(&format!("nav-vhead-{}", h.uid)),
             Self::Session(s) if s.epoch != 0 => emit(&s.vkey(sec_id)),
             Self::Session(s) => {
                 let parts = ["nav-vrow-", sec_id, "\0", s.uid()];
@@ -475,6 +525,8 @@ impl Row {
         match self {
             Self::Draft(d) => format!("nav-draft-{}", d.draft.id),
             Self::Session(s) => format!("nav-row-{}", s.uid()),
+            Self::More(m) => format!("nav-more-{}", m.uid),
+            Self::Heading(h) => format!("nav-pv-head-{}", h.uid),
         }
     }
 }

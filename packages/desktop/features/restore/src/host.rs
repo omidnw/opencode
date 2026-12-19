@@ -213,6 +213,8 @@ pub trait RestoreHost: opencode_kernel::AppEnv {
     fn organize_expanded(&self) -> Option<&HashSet<String>> { None }
     /// Per-server project order in the organized sidebar.
     fn organize_order(&self) -> Option<&BTreeMap<String, Vec<String>>> { None }
+    /// Per-server pinned project ids in the organized sidebar.
+    fn organize_pinned(&self) -> Option<&BTreeMap<String, Vec<String>>> { None }
     /// Applies restored organized-sidebar state.
     fn apply_organize(&mut self, _state: OrganizeState) {}
 

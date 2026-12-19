@@ -53,10 +53,12 @@ pub struct ProjectsInner {
     /// Counter for sessions opened in fixture mode.
     opened: u32,
     /// The retired Projects sidebar's saved state (`sidebar.organize`): kept so Home's lists
-    /// keep project order and older builds round-trip cleanly.
+    /// keep project order and older builds round-trip cleanly. Project View also stores pinned
+    /// project ids per server here.
     pub organize_collapsed: bool,
     pub organize_expanded: HashSet<String>,
     pub organize_order: BTreeMap<String, Vec<String>>,
+    pub organize_pinned: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Default)]

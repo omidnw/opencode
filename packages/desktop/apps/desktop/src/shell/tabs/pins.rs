@@ -485,13 +485,16 @@ pub fn visible_in_group<'a>(s: &App, group: &'a PinGroup) -> Vec<&'a PinRef> {
     }
 }
 
-fn ref_visible(s: &App, r: &PinRef) -> bool {
+pub(crate) fn ref_visible(s: &App, r: &PinRef) -> bool {
     !crate::servers::registry::is_hidden(s, &r.server)
         && !crate::plugin_host::services::session::owners::is_hidden(s, &r.session_id)
+        && (!s.settings.new_navigation.project_view()
+            || s.settings.new_navigation.project_server_allowed(r.server.as_str()))
 }
 
-/// Pinned items belonging to visible (non-hidden) servers (`visibleItems`,
-/// `packages/app/src/shell/titlebar/pinned-area.tsx:79-86`, `opencode#67520`).
+/// Pinned items belonging to visible servers (`visibleItems`,
+/// `packages/app/src/shell/titlebar/pinned-area.tsx:79-86`, `opencode#67520`); Project View also
+/// applies its Servers filter to the pinned strip.
 pub fn visible_items(s: &App) -> Vec<PinItem> {
     let doc = &state(s).doc;
     let mut out = Vec::new();

@@ -14,7 +14,7 @@ pub fn next_after_removal(view: &ListView, uid: &str) -> Option<String> {
     let mut depths: FxHashMap<&str, usize> = FxHashMap::default();
     for sec in &view.sections {
         for row in &sec.rows {
-            let d = match row { Row::Draft(_) => 0, Row::Session(s) => s.depth };
+            let d = match row { Row::Draft(_) | Row::More(_) | Row::Heading(_) => 0, Row::Session(s) => s.depth };
             depths.insert(row.uid(), d);
         }
     }

@@ -109,12 +109,13 @@ impl RestoreTab {
 }
 
 /// Persisted organized-sidebar fields (`sidebar.organize`): Projects collapsed state,
-/// expanded `<server>:<project>` keys, and per-server project order.
+/// expanded `<server>:<project>` keys, per-server project order, and pinned project ids.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrganizeState {
     pub collapsed: bool,
     pub expanded: HashSet<String>,
     pub order: BTreeMap<String, Vec<String>>,
+    pub pinned: BTreeMap<String, Vec<String>>,
 }
 
 /// What the windows are told about where their persisted state lives (`storage::Notice`), once,
@@ -662,13 +663,15 @@ pub fn organize_json(
     collapsed: bool,
     expanded: &HashSet<String>,
     order: &BTreeMap<String, Vec<String>>,
+    pinned: &BTreeMap<String, Vec<String>>,
 ) -> Value {
-    // `expanded`: `Record<"<server>:<project>", boolean>`; `order`: `Record<server, id[]>`.
+    // `expanded`: `Record<"<server>:<project>", boolean>`; `order`: `Record<server, id[]>`;
+    // `pinned`: `Record<server, id[]>`.
     let expanded_map: serde_json::Map<String, Value> = organize_expanded_sorted(expanded)
         .into_iter()
         .map(|k| (k.clone(), Value::Bool(true)))
         .collect();
-    json!({ "projectsCollapsed": collapsed, "expanded": expanded_map, "order": order })
+    json!({ "projectsCollapsed": collapsed, "expanded": expanded_map, "order": order, "pinned": pinned })
 }
 
 /// Decodes Desktop's `sidebar.organize` JSON (including legacy pre-mixed-server plain lists).
@@ -699,9 +702,14 @@ pub fn parse_organize(v: &Value) -> OrganizeState {
         Value::Array(_) => std::iter::once((own.to_owned(), strings(&v["order"]))).collect(),
         _ => BTreeMap::new(),
     };
+    let pinned = match &v["pinned"] {
+        Value::Object(m) => m.iter().map(|(k, ids)| (k.clone(), strings(ids))).collect(),
+        _ => BTreeMap::new(),
+    };
     OrganizeState {
         collapsed,
         expanded,
         order,
+        pinned,
     }
 }

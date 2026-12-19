@@ -103,6 +103,17 @@ fn open_side_tabs(s: &mut App) {
     side_tabs(s);
 }
 
+/// Sidebar Recent list with the opt-in Project view selected.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_project_view(s: &mut App) {
+    open_settled(s);
+    let nav = &mut s.settings.new_navigation;
+    nav.mode = crate::settings::new_navigation::NavMode::Sessions;
+    nav.sidebar_sort = crate::settings::new_navigation::SidebarSort::Recent;
+    nav.sidebar_view = crate::settings::new_navigation::SidebarView::Projects;
+    *s.layout = crate::layout_state::Shell::at_rest(s.settings.effective_tab_layout());
+}
+
 /// Ensures each `(id, title, created, updated)` child session exists under `parent` (inheriting
 /// its project and directory, falling back to `default_dir`) and marks it running when `running`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -298,6 +309,82 @@ rune_register::register!(SCENE_LIST: Scene = [
     // The storybook (⌘⇧D)'s stories are scenes too, under their paths ("Timeline/Send"):
     // `--playground PATH [--variant NAME]` opens one with its motion playing (`stories/mod.rs`).
     ("sidebar-closed", |s| { open_side_tabs(s); *s.sidebar_open = false; }),
+    // Sidebar Recent list with the opt-in Project view: Projects with their sessions.
+    ("project-view", open_project_view),
+    ("project-view-pinned", |s| {
+        open_project_view(s);
+        pin_two(s);
+        let server = crate::servers::runtime::active(s).as_str().to_owned();
+        s.project_state.organize_pinned.entry(server).or_default().insert(0, "686172626f720000".into());
+    }),
+    // Project View with Pinned projects section on: Pinned/Projects headings separate pinned projects.
+    ("project-view-pinned-projects", |s| {
+        open_project_view(s);
+        let server = crate::servers::runtime::active(s).clone();
+        let pins = s.project_state.organize_pinned.entry(server.as_str().to_owned()).or_default();
+        pins.push("686172626f720000".into());
+        pins.push("74696465706f6f6c".into());
+        s.settings.new_navigation.project_options.pinned_projects_section = true;
+    }),
+    // Project View with Pinned sessions section on: one project holds two pinned sessions to reorder.
+    ("project-view-pinned-pair", |s| {
+        open_project_view(s);
+        pin_two(s);
+        let server = crate::servers::runtime::active(s).clone();
+        crate::tabs::pins::update(s, |d| d.pin(crate::tabs::pins::PinRef::new(server.clone(), "ses_fx0007aaaaaaaaaaaaaaaaaa")));
+        s.settings.new_navigation.project_options.pinned_sessions_section = true;
+        s.project_state.organize_pinned.entry(server.as_str().to_owned()).or_default().insert(0, "686172626f720000".into());
+    }),
+    // Recent sort: an unread harbor session lifts harbor above pinned tidepool and its own row
+    // above pinned rows; reading it returns both to the saved pin order.
+    ("project-view-sort-recent", |s| {
+        open_project_view(s);
+        s.requests.clear();
+        for info in s.sessions.iter_mut() {
+            if &*info.id != "ses_fx0007aaaaaaaaaaaaaaaaaa" {
+                info.viewed = info.idle;
+            }
+        }
+        let server = crate::servers::runtime::active(s).clone();
+        let pins = s.project_state.organize_pinned.entry(server.as_str().to_owned()).or_default();
+        pins.push("74696465706f6f6c".into());
+        pins.push("686172626f720000".into());
+        for id in ["ses_fx0003aaaaaaaaaaaaaaaaaa", "ses_fx0006aaaaaaaaaaaaaaaaaa", "ses_fx0007aaaaaaaaaaaaaaaaaa"] {
+            crate::tabs::pins::update(s, |d| d.pin(crate::tabs::pins::PinRef::new(server.clone(), id)));
+        }
+        let opts = &mut s.settings.new_navigation.project_options;
+        (opts.pinned_projects_section, opts.pinned_sessions_section) = (true, true);
+    }),
+    // Running sort: a running kiln session lifts kiln above pinned projects and its pinned row to
+    // the top; when the run succeeds both return to their saved order.
+    ("project-view-sort-running", |s| {
+        open_project_view(s);
+        s.requests.clear();
+        for info in s.sessions.iter_mut() {
+            info.viewed = info.idle;
+        }
+        let server = crate::servers::runtime::active(s).clone();
+        let pins = s.project_state.organize_pinned.entry(server.as_str().to_owned()).or_default();
+        pins.push("74696465706f6f6c".into());
+        pins.push("686172626f720000".into());
+        for id in ["ses_fx0003aaaaaaaaaaaaaaaaaa", "ses_fx0006aaaaaaaaaaaaaaaaaa", "ses_fx0018aaaaaaaaaaaaaaaaaa"] {
+            crate::tabs::pins::update(s, |d| d.pin(crate::tabs::pins::PinRef::new(server.clone(), id)));
+        }
+        let opts = &mut s.settings.new_navigation.project_options;
+        (opts.pinned_projects_section, opts.pinned_sessions_section) = (true, true);
+        s.settings.new_navigation.sidebar_sort = crate::settings::new_navigation::SidebarSort::Running;
+        s.running.insert("ses_fx0018aaaaaaaaaaaaaaaaaa".into());
+        s.fixture_run.playback.push_back((
+            2.8,
+            "session.execution.succeeded".into(),
+            serde_json::json!({ "sessionID": "ses_fx0018aaaaaaaaaaaaaaaaaa" }),
+        ));
+    }),
+    // Settings › Preferences › Navigation while Project view is active: Project view's options rows.
+    ("project-view-settings", |s| {
+        open_project_view(s);
+        s.open_settings();
+    }),
     // Settings › Layout: Tabs at the side, with the session open.
     ("layout-side-tabs", open_side_tabs),
     // Home with Tabs at the side, its compact project scope picker and ProviderTip.

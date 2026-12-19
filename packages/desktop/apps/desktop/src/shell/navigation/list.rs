@@ -188,6 +188,9 @@ fn push_section_stops(out: &mut Vec<FocusStop>, sec: &Section, shelf: bool) {
         push(&|| sec.vhdr_key.clone(), format!("nav-sec-hdr-{}", sec.id), false);
     }
     for r in &sec.rows {
+        if matches!(r, Row::Heading(_)) {
+            continue;
+        }
         push(&|| r.vkey(&sec.id), r.element_key(), true);
         if let Row::Session(sr) = r
             && !sr.more.is_empty()
@@ -294,6 +297,9 @@ pub fn view(s: &App, p: &Pal) -> El {
 
     let shelf_idx = settings.running_tray().then_some(list_view.shelf_idx).flatten();
     let lines = if settings.running_tray() { &list_view.lines_shelf.0 } else { &list_view.lines_inline.0 };
+    // Projects under visible server headers carry the 10 pt server indent; their nested sessions
+    // start from the project icon's own start so the hierarchy stays aligned.
+    let project_indent = list_view.sections.iter().any(|sec| matches!(sec.heading, Some(SectionHeading::Server { .. })));
 
     let body = if list_view.empty && s.live() && crate::launch::waiting(s) {
         let loading = row().key("nav-loading").w_full().padding(8.0).justify_center().child(rune_kit::Loader::new().build(&crate::palette::kit(p)));
@@ -322,7 +328,8 @@ pub fn view(s: &App, p: &Pal) -> El {
         // Pins are side tabs' pinned area, the same in both sorts. Pass only the first 9
         // non-closing UIDs (and only while shortcut hints are shown) so we never clone the full
         // session list via `App::nav_order`.
-        let pinned = if crate::view::sidebar::pinned_area::has_visible_items(s) {
+        let hide_pinned_strip = settings.recent_list() && !settings.project_options.show_pinned_under_automations;
+        let pinned = if !hide_pinned_strip && crate::view::sidebar::pinned_area::has_visible_items(s) {
             let mut shortcuts = [""; crate::view::sidebar::pinned_area::SHORTCUT_LIMIT];
             let len = if crate::tab_hints::shown(s) {
                 crate::view::sidebar::pinned_area::take_shortcut_uids(s, &list_view.order, &mut shortcuts)
@@ -371,7 +378,9 @@ pub fn view(s: &App, p: &Pal) -> El {
                         let row_idx = row as usize;
                         let next_depth = section.rows.get(row_idx + 1).and_then(|r| match r {
                             super::view_model::Row::Session(sr) => Some(sr.depth),
-                            super::view_model::Row::Draft(_) => None,
+                            super::view_model::Row::Draft(_)
+                            | super::view_model::Row::More(_)
+                            | super::view_model::Row::Heading(_) => None,
                         });
                         let under_project = matches!(section.heading, Some(SectionHeading::Project { .. }));
                         let under_server = matches!(section.heading, Some(SectionHeading::Server { .. }));
@@ -380,7 +389,8 @@ pub fn view(s: &App, p: &Pal) -> El {
                         first_row = false;
                         let h = match r {
                             super::view_model::Row::Session(_) => super::row::Design::of(shown, under_project, under_server).height(),
-                            super::view_model::Row::Draft(_) => 28.0,
+                            super::view_model::Row::Draft(_) | super::view_model::Row::More(_) => 28.0,
+                            super::view_model::Row::Heading(_) => 24.0,
                         };
                         let selected = input.selected.as_deref() == Some(r.selection_key());
                         let row_y = y;
@@ -394,7 +404,21 @@ pub fn view(s: &App, p: &Pal) -> El {
                         if let Some((from, run)) = gap_run.take() {
                             rows.push(crate::view::sidebar::sections::band_spacer(format!("nav-gap-{}-{from}", section.id), run));
                         }
-                        let row_el = render_row(s, p, r, selected, next_depth, pos as usize, size as usize, shown, &input.servers, under_project, under_server, actions);
+                        let row_el = render_row(
+                            s,
+                            p,
+                            r,
+                            selected,
+                            next_depth,
+                            pos as usize,
+                            size as usize,
+                            shown,
+                            &input.servers,
+                            under_project,
+                            under_server,
+                            project_indent,
+                            actions,
+                        );
                         let slot = el().key(r.vkey(&section.id)).w_full().child(row_el).focus_return("nav-sessions-panes");
                         rows.push(crate::view::sidebar::sections::row_slot(s, slot).mt(gap));
                     }
@@ -432,7 +456,7 @@ pub fn view(s: &App, p: &Pal) -> El {
             .pb(10.0)
             .child(render_section_header(s, p, sec, false));
         if !sec.rows.is_empty() {
-            let rows = render_section_rows(s, p, sec, input.selected.as_deref(), shown, &input.servers, &settings.row_actions);
+            let rows = render_section_rows(s, p, sec, input.selected.as_deref(), shown, &input.servers, false, &settings.row_actions);
             tray = tray.child(opencode_ui::scroller::scroller(SHELF_SCROLL_KEY).hidden(
                 col().w_full().shrink().min_h(0.0).pl(INSET_START).pr(INSET_END + GAP_ROOM),
                 rows,

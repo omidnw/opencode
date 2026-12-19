@@ -2,7 +2,7 @@
 //! (`packages/app/src/shell/navigation/view-menu.tsx`, `opencode#68927`): Sort first, then Group by,
 //! Show on row and Actions (sorted by Manual, its own Group by).
 
-use opencode_feature_settings::new_navigation::{GroupBy, HideAction, ManualGroupBy, RowAction, SidebarSort, toggle_row_action};
+use opencode_feature_settings::new_navigation::{GroupBy, HideAction, ManualGroupBy, RowAction, SidebarSort, SidebarView, toggle_row_action};
 use opencode_i18n::t;
 use opencode_kit::servers::ServerKey;
 use opencode_ui::focus::FocusExt;
@@ -63,17 +63,104 @@ fn reopen(s: &mut App, server: &ServerKey, id: &str, tx: &mut Tx) {
     tx.scroll_into_view_in(super::list::SCROLL_KEY, format!("nav-vhdr-{section}"));
 }
 
-/// Sort: Recent (every session) or Manual (your open tabs, like side tabs).
+const PROJECT_LIMITS: [usize; 6] = [3, 5, 9, 12, 15, 0];
+
+fn project_limit_label(limit: usize) -> String {
+    if limit == 0 { t!("rune.navigation.project.all").to_owned() } else { limit.to_string() }
+}
+
+/// Project View's own options: pinned section toggles, sessions-per-project limit and
+/// multi-server filter.
+fn project_view_menu(s: &App) -> Menu {
+    let opts = &s.settings.new_navigation.project_options;
+    let limits = PROJECT_LIMITS.into_iter().fold(
+        Menu::new(t!("rune.navigation.project.sessionsPerProject")).min_width(160.0),
+        |m, n| m.item(Item::new(format!("navv:pv:limit:{n}"), project_limit_label(n)).radio(opts.sessions_per_project == n)),
+    );
+    let mut menu = Menu::new(t!("rune.navigation.view.projects"))
+        .min_width(220.0)
+        .item(
+            Item::new("navv:pv:pinned-projects", t!("rune.navigation.project.pinnedProjects"))
+                .checked(opts.pinned_projects_section)
+                .keep_open(),
+        )
+        .item(
+            Item::new("navv:pv:pinned-sessions", t!("rune.navigation.project.pinnedSessions"))
+                .checked(opts.pinned_sessions_section)
+                .keep_open(),
+        )
+        .item(
+            Item::new("navv:pv:lift-active", t!("rune.navigation.project.liftActive"))
+                .checked(opts.lift_active)
+                .keep_open(),
+        )
+        .item(
+            Item::new("navv:pv:drop-indicator", t!("rune.navigation.project.showDropIndicator"))
+                .checked(opts.show_drop_indicator)
+                .keep_open(),
+        )
+        .item(
+            Item::new("navv:pv:pinned-strip", t!("rune.navigation.project.showPinnedUnderAutomations"))
+                .checked(opts.show_pinned_under_automations)
+                .keep_open(),
+        )
+        .submenu_value(
+            "navv:pv:limit",
+            t!("rune.navigation.project.sessionsPerProject"),
+            project_limit_label(opts.sessions_per_project),
+            limits,
+        );
+    if crate::servers::registry::visible(s).len() > 1 {
+        let (input, _) = super::cached_view(s);
+        let current = opts
+            .server_filter
+            .as_deref()
+            .and_then(|only| input.servers.iter().find(|srv| srv.key.as_str() == only).map(|srv| srv.name.clone()))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| t!("rune.navigation.project.allServers").to_owned());
+        let mut servers = Menu::new(t!("rune.navigation.project.servers"))
+            .min_width(160.0)
+            .item(Item::new("navv:pv:server:all", t!("rune.navigation.project.allServers")).radio(opts.server_filter.is_none()));
+        for srv in input.servers.iter() {
+            let key = srv.key.as_str();
+            if key.is_empty() || key.contains('\0') {
+                continue;
+            }
+            let label = if srv.name.is_empty() { key.to_owned() } else { srv.name.clone() };
+            servers = servers.item(
+                Item::new(format!("navv:pv:server:{key}"), label).radio(opts.server_filter.as_deref() == Some(key)),
+            );
+        }
+        menu = menu.submenu_value("navv:pv:server", t!("rune.navigation.project.servers"), current, servers);
+    }
+    menu
+}
+
+/// View: the Sidebar's Recent list as flat sessions or projects with their sessions.
+fn view_submenu(s: &App) -> Menu {
+    let current = s.settings.new_navigation.sidebar_view;
+    SidebarView::ALL.into_iter().fold(
+        Menu::new(t!("rune.navigation.view.view")).min_width(160.0),
+        |m, o| m.item(Item::new(format!("navv:view:{}", o.name()), o.label()).radio(o == current)),
+    )
+}
+
+/// Sort: Recent (every session), Manual (open tabs, like side tabs), or Running (active work first).
+fn sort_submenu(s: &App) -> Menu {
+    let current = s.settings.new_navigation.sidebar_sort;
+    SidebarSort::ALL.into_iter().fold(
+        Menu::new(t!("rune.navigation.sort.title")).min_width(160.0),
+        |m, o| m.item(Item::new(format!("navv:sort:{}", o.name()), o.label()).radio(o == current)),
+    )
+}
+
 fn sort_menu(s: &App) -> Menu {
     let current = s.settings.new_navigation.sidebar_sort;
-    let sort = SidebarSort::ALL.into_iter().fold(Menu::new(t!("rune.navigation.sort.title")).min_width(160.0), |m, o| {
-        m.item(Item::new(format!("navv:sort:{}", o.name()), o.label()).radio(o == current))
-    });
     Menu::new(t!("navigation.view.title"))
         .align(Align::End)
         .min_width(220.0)
         .gap(4.0)
-        .submenu_value("navv:sort", t!("rune.navigation.sort.title"), current.label(), sort)
+        .submenu_value("navv:sort", t!("rune.navigation.sort.title"), current.label(), sort_submenu(s))
 }
 
 /// Show on row: toggles that stay open. Server only while more than one server is connected.
@@ -133,15 +220,64 @@ fn build_menu(s: &App) -> Menu {
         Menu::new(t!("navigation.setting.groupBy.title")).min_width(160.0),
         |m, g| m.item(Item::new(format!("navv:groupBy:{}", g.name()), g.label()).radio(g == eff_group)),
     );
-
-    sort_menu(s)
-        .submenu_value("navv:groupBy", t!("navigation.setting.groupBy.title"), eff_group.label(), group_by)
-        .submenu("navv:row", t!("rune.navigation.view.row"), row_menu(s))
+    // Sidebar Recent (List and Project view) opens the menu from the sliders button towards the
+    // main pane, as the plugin's List options does.
+    let mut menu = Menu::new(t!("navigation.view.title"))
+        .min_width(220.0)
+        .gap(4.0)
+        .submenu_value("navv:view", t!("rune.navigation.view.view"), nav.sidebar_view.label(), view_submenu(s))
+        .submenu_value("navv:sort", t!("rune.navigation.sort.title"), nav.sidebar_sort.label(), sort_submenu(s));
+    if nav.project_view() {
+        menu = menu.submenu("navv:pv", t!("rune.navigation.view.projects"), project_view_menu(s));
+    } else {
+        menu = menu.submenu_value("navv:groupBy", t!("navigation.setting.groupBy.title"), eff_group.label(), group_by);
+    }
+    menu.submenu("navv:row", t!("rune.navigation.view.row"), row_menu(s))
         .submenu("navv:actions", t!("rune.navigation.view.actions"), actions_menu(s))
 }
 
 fn handle_pick(s: &mut App, picked: &str, tx: &mut Tx) {
     let Some(rest) = picked.strip_prefix("navv:") else { return };
+    if let Some(option) = rest.strip_prefix("pv:") {
+        if option == "pinned-projects" {
+            s.change_settings(|x| {
+                let o = &mut x.new_navigation.project_options;
+                o.pinned_projects_section = !o.pinned_projects_section;
+            });
+        } else if option == "pinned-sessions" {
+            s.change_settings(|x| {
+                let o = &mut x.new_navigation.project_options;
+                o.pinned_sessions_section = !o.pinned_sessions_section;
+            });
+        } else if option == "lift-active" {
+            s.change_settings(|x| {
+                let o = &mut x.new_navigation.project_options;
+                o.lift_active = !o.lift_active;
+            });
+        } else if option == "drop-indicator" {
+            s.change_settings(|x| {
+                let o = &mut x.new_navigation.project_options;
+                o.show_drop_indicator = !o.show_drop_indicator;
+            });
+        } else if option == "pinned-strip" {
+            s.change_settings(|x| {
+                let o = &mut x.new_navigation.project_options;
+                o.show_pinned_under_automations = !o.show_pinned_under_automations;
+            });
+        } else if let Some(v) = option.strip_prefix("limit:") {
+            let next = v.parse::<usize>().unwrap_or(5).min(999);
+            s.change_settings(|x| x.new_navigation.project_options.sessions_per_project = next);
+        } else if let Some(v) = option.strip_prefix("server:") {
+            let next = if v == "all" { None } else { Some(v.to_owned()) };
+            s.change_settings(|x| x.new_navigation.project_options.server_filter = next);
+        }
+        return;
+    }
+    if let Some(v) = rest.strip_prefix("view:") {
+        let next = SidebarView::parse(Some(v));
+        s.change_settings(|x| x.new_navigation.sidebar_view = next);
+        return;
+    }
     if let Some(v) = rest.strip_prefix("sort:") {
         let next = SidebarSort::parse(Some(v));
         s.change_settings(|x| x.new_navigation.sidebar_sort = next);
@@ -188,7 +324,10 @@ fn handle_pick(s: &mut App, picked: &str, tx: &mut Tx) {
 /// The List options menu with Recent's Open project rows, `targets` taking each one's project.
 fn full_menu(s: &App, targets: &mut Vec<(ServerKey, String)>) -> Menu {
     let menu = build_menu(s);
-    if !(s.settings.new_navigation.recent_list() && s.settings.new_navigation.group_by == GroupBy::Project) {
+    if !(s.settings.new_navigation.recent_list()
+        && !s.settings.new_navigation.project_view()
+        && s.settings.new_navigation.group_by == GroupBy::Project)
+    {
         return menu;
     }
     let projects = closed_projects(s, targets);

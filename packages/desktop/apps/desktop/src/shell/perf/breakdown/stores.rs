@@ -134,6 +134,13 @@ fn half_and_projects_state_bytes(app: &App, seen_bytes: &mut HashSet<usize>) -> 
                 .organize_order
                 .iter()
                 .map(|(k, v)| k.capacity().saturating_add(string_slice_bytes(v.as_slice(), v.capacity()))),
+        ))
+        .saturating_add(inner.organize_pinned.len().saturating_mul(size_of::<(String, Vec<String>)>().saturating_mul(2)))
+        .saturating_add(sat_sum(
+            inner
+                .organize_pinned
+                .iter()
+                .map(|(k, v)| k.capacity().saturating_add(string_slice_bytes(v.as_slice(), v.capacity()))),
         ));
     match &inner.import.state {
         crate::projects::import::State::Idle => {}

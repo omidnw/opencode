@@ -44,12 +44,17 @@ pub(super) fn render_row(
     servers: &[NavServer],
     under_project: bool,
     under_server: bool,
+    project_indent: bool,
     actions: &[RowAction],
 ) -> El {
+    let project_offset = if under_project && project_indent { 10.0 } else { 0.0 };
     let el = match r {
         Row::Draft(d) => render_draft_row(s, p, d, selected, pos, size),
+        Row::More(more) => super::project_view::render_more_row(p, more, pos, size, project_offset),
+        Row::Heading(heading) => super::project_view::render_heading_row(p, heading, pos, size, project_offset),
         Row::Session(sr) => {
-            let row_el = render_session_row(s, p, sr, selected, next_depth, pos, size, shown, servers, under_project, under_server, actions);
+            let row_el =
+                render_session_row(s, p, sr, selected, next_depth, pos, size, shown, servers, under_project, under_server, actions, project_offset);
             if sr.more.is_empty() {
                 row_el
             } else {
@@ -58,7 +63,7 @@ pub(super) fn render_row(
                 // push_node appends these as it returns from each subtree, deepest first.
                 for (i, more) in sr.more.iter().enumerate() {
                     let next = sr.more.get(i + 1).map(|m| m.depth).or(next_depth).unwrap_or(0);
-                    stack = stack.child(render_subagent_more(p, nesting, more, next));
+                    stack = stack.child(render_subagent_more(p, nesting, more, next, project_offset));
                 }
                 stack
             }
@@ -78,6 +83,7 @@ pub(super) fn render_section_rows(
     selected: Option<&str>,
     shown: Shown,
     servers: &[NavServer],
+    project_indent: bool,
     actions: &[RowAction],
 ) -> El {
     let under_project = matches!(sec.heading, Some(SectionHeading::Project { .. }));
@@ -87,9 +93,23 @@ pub(super) fn render_section_rows(
     for (idx, r) in sec.rows.iter().enumerate() {
         let next_depth = sec.rows.get(idx + 1).and_then(|n| match n {
             Row::Session(sr) => Some(sr.depth),
-            Row::Draft(_) => None,
+            Row::Draft(_) | Row::More(_) | Row::Heading(_) => None,
         });
-        let row_el = render_row(s, p, r, selected == Some(r.selection_key()), next_depth, idx + 1, size, shown, servers, under_project, under_server, actions);
+        let row_el = render_row(
+            s,
+            p,
+            r,
+            selected == Some(r.selection_key()),
+            next_depth,
+            idx + 1,
+            size,
+            shown,
+            servers,
+            under_project,
+            under_server,
+            project_indent,
+            actions,
+        );
         list = list.child(slot(s, el().key(r.vkey(&sec.id)).w_full().child(row_el)));
     }
     list
@@ -194,7 +214,7 @@ fn subagent_toggle(p: &Pal, sr: &SessionRow, view: SubagentView) -> El {
             .mirror_in_rtl())
 }
 
-fn render_subagent_more(p: &Pal, nesting: Nesting, more: &SubagentMore, next_depth: usize) -> El {
+fn render_subagent_more(p: &Pal, nesting: Nesting, more: &SubagentMore, next_depth: usize, offset: f32) -> El {
     let mut depth_buf = [0u8; 20];
     let mut depth_at = depth_buf.len();
     let mut n = more.depth;
@@ -215,13 +235,14 @@ fn render_subagent_more(p: &Pal, nesting: Nesting, more: &SubagentMore, next_dep
             opencode_i18n::locale().id(),
             session_view::scroller::device_scale().to_bits(),
             (nesting as u8, more.parent_key.as_str(), more.parent_uid.as_str(), more.count, more.depth, more.expanded, next_depth),
+            offset.to_bits(),
         )
             .hash(&mut h);
         h.finish()
     };
     with_stack_key_parts(&["nav-sub-more-wrap-", more.parent_uid.as_str(), "-", depth], |wrap_key| {
         rune::memo(wrap_key, ver, || {
-            let start = row_start(nesting, more.depth);
+            let start = row_start(nesting, more.depth, offset);
             let label = if more.expanded { t!("ui.common.showLess").to_owned() } else { t!("navigation.subagents.viewAll", count = more.count) };
             let btn_key = more.element_key();
             let parent_key = more.parent_key.clone();
@@ -236,7 +257,7 @@ fn render_subagent_more(p: &Pal, nesting: Nesting, more: &SubagentMore, next_dep
                         })
                         .child(fade(text(label).font(UI_MED).color(p.faint), UI_MED)),
                 )
-                .children(guides(p, nesting, more.depth, next_depth, 6.0))
+                .children(guides(p, nesting, more.depth, next_depth, 6.0, offset))
         })
     })
 }
@@ -255,6 +276,7 @@ fn render_session_row(
     under_project: bool,
     under_server: bool,
     actions: &[RowAction],
+    project_offset: f32,
 ) -> El {
     let info = &sr.session;
     let design = Design::of(shown, under_project, under_server);
@@ -279,9 +301,17 @@ fn render_session_row(
     // Read `PIN_DRAG` outside the row's `rune::memo` so the sidebar region subscribes to it; the
     // row's drag offset and lifted flag join `row_ver` so only rows whose place changes rebuild.
     let draggable = sr.pinned && sr.depth == 0 && !sr.archived;
+    let pin_scope = super::pin_drag::PinScope::Project;
+    let show_drop_indicator = draggable && super::pin_drag::show_drop_indicator(s);
+    let pin_drop_line = if show_drop_indicator { super::pin_drag::drop_line(s, pin_scope, sr.uid()) } else { None };
+    let pin_drop_tag = match pin_drop_line {
+        Some(super::pin_drag::DropLine::Before) => 1u8,
+        Some(super::pin_drag::DropLine::After) => 2u8,
+        None => 0u8,
+    };
     let (drag_offset, drag_lifted) = if draggable {
         let drag = s.kernel.slots.get(&super::pin_drag::PIN_DRAG);
-        (drag.offset(sr.uid()), drag.lifted(sr.uid()))
+        (drag.offset(pin_scope, sr.uid()), drag.lifted(pin_scope, sr.uid()))
     } else {
         (0.0, false)
     };
@@ -299,7 +329,7 @@ fn render_session_row(
             (&*info.directory, info.project_id.as_deref(), &*info.project_name, project_key),
             (info.running_children, info.status, info.activity, info.archived, info.hidden),
             (sr.status, sr.depth, sr.subagents, sr.pinned, selected, sr.archived, sr.hidden_until_reply, ArchiveAction::for_row(sr)),
-            (drag_offset.to_bits(), drag_lifted),
+            (drag_offset.to_bits(), drag_lifted, pin_drop_tag),
             (pos, size, under_project, under_server, marked, muted, has_draft, multi_selected, heard),
             (design, actions, server_label.as_deref(), age),
         )
@@ -422,7 +452,7 @@ fn render_session_row(
                 .position_in_set(pos, size)
                 .w_full()
                 .min_h(h)
-                .pl(row_start(nesting, sr.depth))
+                .pl(row_start(nesting, sr.depth, project_offset))
                 .pr(end_pad)
                 .pt(if stacked { 6.0 } else { 0.0 })
                 .pb(if stacked { design.pad_bottom() } else { 0.0 })
@@ -438,7 +468,7 @@ fn render_session_row(
                 .hover(if highlighted { p.pressed } else { p.hover })
                 .press(p.pressed)
                 .on_press(move |s: &mut App, tx: &mut Tx| {
-                    if draggable && super::pin_drag::take_press(s, &uid_press) {
+                    if draggable && super::pin_drag::take_press(s, pin_scope, &uid_press) {
                         return;
                     }
                     if crate::view::sidebar::selection::handle_press(s, &sel_press, tx) {
@@ -463,7 +493,13 @@ fn render_session_row(
                 .child(stack)
                 .children(heard.map(|tab| crate::view::sidebar::pins::speaker_mark(p, tab)))
                 .children(sr.subagents.map(|view| subagent_toggle(p, sr, view)));
-            let row_el = if draggable { pinned_drag(row_el, sr.uid(), drag_offset, drag_lifted) } else { row_el };
+            let row_el = if let Some(line) = pin_drop_line {
+                let y = match line { super::pin_drag::DropLine::Before => -1.0, super::pin_drag::DropLine::After => h - 1.0 };
+                row_el.child(el().key("pin-drop-line").absolute(0.0, y).w_full().h(2.0).radius(1.0).fill(p.bg_accent).a11y_hidden())
+            } else {
+                row_el
+            };
+            let row_el = if draggable { super::pin_drag::attach_drag(row_el, pin_scope, sr.uid(), drag_offset, drag_lifted) } else { row_el };
             if muted || has_draft {
                 let tab_status = match sr.status {
                     Status::Working => Some(rune_kit::shell::TabItemStatus::Busy),
@@ -498,26 +534,10 @@ fn render_session_row(
     let next = sr.more.first().map(|m| m.depth).or(next_depth).unwrap_or(0);
     el().w_full()
         .child(row_el)
-        .children(guides(p, nesting, sr.depth, next, if stacked { 8.0 } else { 6.0 }))
-        .children(stem_top.map(|top| stem(p, nesting, sr.depth, top)))
+        .children(guides(p, nesting, sr.depth, next, if stacked { 8.0 } else { 6.0 }, project_offset))
+        .children(stem_top.map(|top| stem(p, nesting, sr.depth, top, project_offset)))
 }
-/// A pinned row reorders by dragging (`pin_drag.rs`): it reports where it lays out, follows the
-/// pointer above its neighbours while lifted, and steps aside as another passes it.
-fn pinned_drag(row_el: El, uid: &str, offset: f32, lifted: bool) -> El {
-    let (rect_uid, drag_uid) = (uid.to_owned(), uid.to_owned());
-    let row_el = row_el
-        .on_layout_tx(move |s: &mut App, rect: [f32; 4], tx: &mut Tx| {
-            tx.live_only();
-            super::pin_drag::note_rect(s, &rect_uid, rect);
-        })
-        .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| super::pin_drag::on_drag(s, &drag_uid, d, tx))
-        .offset(0.0, offset);
-    if lifted {
-        row_el.raise().offset_motion(rune::Anim::INSTANT)
-    } else {
-        row_el.offset_motion(GLIDE)
-    }
-}
+
 
 /// Quantized age bucket for a row's relative timestamp ("now", "5m", "2h", "3d", "2w", "4mo",
 /// "1y"). Depends solely on the floor-minute delta `(now - then).div_euclid(60_000)`; formatted with

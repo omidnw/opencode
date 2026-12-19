@@ -387,11 +387,12 @@ impl RestoreHost for App {
     fn organize_collapsed(&self) -> bool { self.project_state.organize_collapsed }
     fn organize_expanded(&self) -> Option<&HashSet<String>> { Some(&self.project_state.organize_expanded) }
     fn organize_order(&self) -> Option<&BTreeMap<String, Vec<String>>> { Some(&self.project_state.organize_order) }
-
+    fn organize_pinned(&self) -> Option<&BTreeMap<String, Vec<String>>> { Some(&self.project_state.organize_pinned) }
     fn session_pinned(&self, id: &str) -> bool { crate::tabs::pins::state(self).doc.refs().any(|r| r.session_id == id) }
     fn apply_organize(&mut self, state: OrganizeState) {
         let st = &mut *self.project_state;
-        (st.organize_collapsed, st.organize_expanded, st.organize_order) = (state.collapsed, state.expanded, state.order);
+        (st.organize_collapsed, st.organize_expanded, st.organize_order, st.organize_pinned) =
+            (state.collapsed, state.expanded, state.order, state.pinned);
     }
 
     fn settings_page_id(&self) -> &str { self.kernel.slots.get(&crate::settings::SETTINGS_PAGES).page.id() }

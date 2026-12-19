@@ -8,7 +8,7 @@ use opencode_ui::focus::FocusExt;
 use opencode_ui::palette::Pal;
 use opencode_ui::popup::{self, Item, Menu};
 use opencode_ui::virtual_key::with_prefixed_key;
-use rune::{El, Tx, el, icon, row, spacer, text};
+use rune::{El, TextStyle, Tx, el, icon, row, spacer, text};
 use rune_kit::shell::TabItemStatus;
 use rune_theme_opencode::icons as ic;
 
@@ -16,6 +16,8 @@ use super::super::view_model::{DateSection, HiddenMark, Section, SectionHeading,
 use super::super::state_mut;
 use crate::App;
 use crate::view::sidebar::section_head;
+
+const GROUP_COUNT: TextStyle = TextStyle::new(11.0, 440.0).lh(16.0);
 
 fn section_title(heading: &SectionHeading) -> String {
     match heading {
@@ -25,6 +27,9 @@ fn section_title(heading: &SectionHeading) -> String {
         SectionHeading::Date(date) => date_title(*date).to_owned(),
         SectionHeading::Project { name, .. } if name.is_empty() => t!("navigation.section.noProject").to_owned(),
         SectionHeading::Project { name, .. } | SectionHeading::Server { name } | SectionHeading::User { name, .. } => name.clone(),
+        SectionHeading::Projects => t!("home.projects").to_owned(),
+        SectionHeading::ProjectGroup { pinned: true, .. } => t!("navigation.section.pinned").to_owned(),
+        SectionHeading::ProjectGroup { pinned: false, .. } => t!("home.projects").to_owned(),
         SectionHeading::Running => t!("navigation.section.running").to_owned(),
         SectionHeading::Archived => t!("navigation.section.archived").to_owned(),
     }
@@ -56,19 +61,46 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
         }
         _ => None,
     };
+    let pv = super::super::project_view::active(s);
+    let pv_project = if pv {
+        match heading {
+            SectionHeading::Project { server: Some(srv), project_id: Some(pid), .. } => Some((srv.clone(), pid.clone())),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let icons_ver = matches!(heading, SectionHeading::Project { project_id: Some(_), .. }).then(|| {
         let _ = &*s.appearance_state.icons;
         (rune::Tracked::id(&s.appearance_state.icons), rune::Tracked::version(&s.appearance_state.icons))
     });
     let has_marks = !sec.unread.is_empty();
-    let projectless = matches!(heading, SectionHeading::Project { project_id: None, .. }) && crate::start_location::no_project(s);
+    let projectless = matches!(heading, SectionHeading::Project { project_id: None, .. })
+        && (pv || crate::start_location::no_project(s));
     // Recent can be cleared out in one go: each session comes back on its next reply.
     let hide_all = matches!(heading, SectionHeading::Status(StatusBucket::Idle)) && !(sec.unread.is_empty() && sec.read.is_empty());
     let has_context = projectless || matches!(heading, SectionHeading::Project { project_id: Some(_), .. }) || has_marks || hide_all;
     let menu_server: Option<&ServerKey> = has_context.then(|| match heading {
-        SectionHeading::Project { server: Some(srv), project_id: Some(_), .. } => srv,
+        SectionHeading::Project { server: Some(srv), project_id, .. } if pv || project_id.is_some() => srv,
         _ => crate::servers::runtime::active(s),
     });
+    let pv_project_key = pv_project
+        .as_ref()
+        .and_then(|(srv, pid)| super::super::project_view::scoped_key(srv, pid));
+    let drag_offset = pv_project_key.as_ref().map_or(0.0, |key| super::super::project_view::drag_offset(s, key));
+    let drag_lifted = pv_project_key.as_ref().is_some_and(|key| super::super::project_view::drag_lifted(s, key));
+    let pv_pinned = pv_project
+        .as_ref()
+        .is_some_and(|(srv, pid)| super::super::project_view::pinned(s, srv, pid));
+    let drop_line = pv_project_key.as_ref().and_then(|key| super::super::project_view::drop_line(s, key));
+    let drop_line_tag = match drop_line {
+        Some(super::super::project_view::DropLine::Before) => 1u8,
+        Some(super::super::project_view::DropLine::After) => 2u8,
+        None => 0u8,
+    };
+    let multi_server = pv
+        && crate::servers::registry::visible(s).len() > 1
+        && s.settings.new_navigation.project_options.server_filter.is_none();
     let hidden_draft = sec.collapsed
         && sec.hidden_sessions.iter().any(|(srv, id)| crate::view::sidebar::pins::session_has_draft(s, srv, id, false));
     let hdr_ver = {
@@ -87,6 +119,8 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
             (proj_key, projectless),
             menu_server.map(ServerKey::as_str),
             (options, options && s.popup.open_at(super::super::customize::ANCHOR)),
+            (pv, pv_project.as_ref().map(|(srv, pid)| (srv.as_str(), pid.as_str())), multi_server, pv_pinned, drop_line_tag),
+            (drag_offset.to_bits(), drag_lifted),
         )
             .hash(&mut h);
         match heading {
@@ -101,6 +135,8 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
                 .hash(&mut h),
             SectionHeading::Server { name } => (3u8, name.as_str()).hash(&mut h),
             SectionHeading::User { id, name } => (4u8, id.as_str(), name.as_str()).hash(&mut h),
+            SectionHeading::Projects => 8u8.hash(&mut h),
+            SectionHeading::ProjectGroup { pinned, count } => (9u8, *pinned, *count).hash(&mut h),
             SectionHeading::Running => 5u8.hash(&mut h),
             SectionHeading::Archived => 6u8.hash(&mut h),
             SectionHeading::Date(d) => (7u8, d.id()).hash(&mut h),
@@ -127,14 +163,24 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
             SectionHeading::Project { project_id: None, .. } if projectless => {
                 Some(el().key("no-project-icon").size(16.0, 16.0).center().child(icon(&ic::FOLDER, 14.0).color(p.icon_muted)))
             }
+            SectionHeading::Projects => Some(el().key("projects-icon").size(16.0, 16.0).center().child(icon(&ic::FOLDER, 14.0).color(p.icon_muted))),
             SectionHeading::Server { .. } => Some(el().key("server-icon").size(16.0, 16.0).center().child(icon(&ic::SERVER, 12.0).color(p.icon_muted))),
             _ => None,
         };
         let tray = matches!(heading, SectionHeading::Running);
-        let label = title;
+        let label = match heading {
+            SectionHeading::ProjectGroup { count, .. } => format!("{title} {count}"),
+            _ => title.clone(),
+        };
         let has_leading = leading.is_some();
         let running_group = tray || matches!(heading, SectionHeading::Status(StatusBucket::Running));
-        let title_el = section_head::label(label.clone(), p.muted, has_leading);
+        let title_el = section_head::label(title, p.muted, has_leading);
+        let group_count = match heading {
+            SectionHeading::ProjectGroup { count, .. } => {
+                Some(el().key("group-count").child(text(count.to_string()).font(GROUP_COUNT).color(p.faint)))
+            }
+            _ => None,
+        };
         // No chevron: a collapsed section shows how many sessions it holds in a badge after its
         // name, and its status in the end slot, as Manual's headers do (`sections::header`).
         // Collapsed, Group by Status's Running keeps its name with only a spinner on the right.
@@ -147,12 +193,28 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
                 HiddenMark::Working => TabItemStatus::Busy,
             })
         };
-        let end = section_head::tail(
-            hidden_draft.then(|| crate::view::sidebar::pins::draft_mark(p)),
-            crate::view::sidebar::sections::head_end_slot(p, status, false),
-        );
+        let add_project = matches!(heading, SectionHeading::Projects).then(|| {
+            crate::view::home::projects::icon_button(p, "pv-add-project", t!("home.project.add"), &ic::PLUS, false)
+                .on_press(|s: &mut App, tx: &mut Tx| s.open_project_dialog(tx))
+        });
+        let pin_project = pv_project
+            .as_ref()
+            .map(|(srv, pid)| super::super::project_view::pin_button(p, srv, pid, pv_pinned));
+        let end = row()
+            .key("tail")
+            .gap(3.0)
+            .center_y()
+            .children(add_project)
+            .children(pin_project)
+            .children(hidden_draft.then(|| crate::view::sidebar::pins::draft_mark(p)))
+            .children((!matches!(heading, SectionHeading::Projects)).then(|| crate::view::sidebar::sections::head_end_slot(p, status, false)));
         let count_badge = |count: usize| section_head::count_badge(p, count);
         let collapsed_count = (sec.collapsible && sec.collapsed).then(|| count_badge(sec.hidden_sessions.len() + sec.rows.len()));
+        let indent = if multi_server && matches!(heading, SectionHeading::Project { .. } | SectionHeading::ProjectGroup { .. }) {
+            10.0
+        } else {
+            0.0
+        };
         let mut hdr = section_head::motion(
             row()
                 .key(hdr_key)
@@ -160,7 +222,7 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
                 .w_full()
                 .h(if tray { 32.0 } else { section_head::H })
                 // The tray spans the sidebar's full width, so its header adds back the sidebar's insets.
-                .pl(section_head::PAD_START + if tray { crate::view::sidebar::INSET_START } else { 0.0 })
+                .pl(section_head::PAD_START + if tray { crate::view::sidebar::INSET_START } else { indent })
                 .gap(section_head::GAP)
                 .center_y()
                 .radius(if tray { 0.0 } else { section_head::RADIUS }),
@@ -193,7 +255,11 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
             if sec.collapsible {
                 // Folding rides the list's growth springs: the rows close or open as the
                 // sections below slide.
+                let drag_press = pv_project_key.clone();
                 hdr = hdr.expanded(!sec.collapsed).on_press(move |s: &mut App, _: &mut Tx| {
+                    if drag_press.as_deref().is_some_and(|key| super::super::project_view::take_drag_press(s, key)) {
+                        return;
+                    }
                     let c = &mut state_mut(s).collapsed;
                     if !c.remove(&sec_id) {
                         c.insert(sec_id.clone());
@@ -206,11 +272,37 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
             hdr = if tray {
                 hdr.child(title_el).child(count_badge(sec.hidden_sessions.len() + sec.rows.len())).child(spacer())
             } else {
-                hdr.children(leading).child(title_el).children(collapsed_count).child(spacer())
+                hdr.children(leading).child(title_el).children(collapsed_count).child(spacer()).children(group_count)
             };
             (hdr, hdr_end) = section_head::end(s, p, hdr, end, marked, options && !tray, sec.collapsed);
         }
         hdr = hdr.pr(hdr_end + if tray { crate::view::sidebar::INSET_END + crate::view::sidebar::GAP_ROOM } else { 0.0 });
+        if let Some(key) = pv_project_key.clone() {
+            let layout_key = key.clone();
+            hdr = hdr
+                .on_layout_tx(move |s: &mut App, rect: [f32; 4], tx: &mut Tx| {
+                    tx.live_only();
+                    super::super::project_view::note_drag_rect(s, &layout_key, rect);
+                })
+                .on_drag(move |s: &mut App, d: &mut rune::Drag, tx: &mut Tx| {
+                    super::super::project_view::drag_header(s, &key, d, tx);
+                });
+        }
+        if drag_offset != 0.0 || drag_lifted {
+            hdr = hdr.offset(0.0, drag_offset);
+            if drag_lifted {
+                hdr = hdr.raise();
+            }
+        }
+        if let Some(line) = drop_line {
+            let y = match line {
+                super::super::project_view::DropLine::Before => -1.0,
+                super::super::project_view::DropLine::After => section_head::H - 1.0,
+            };
+            hdr = hdr.child(
+                el().key("pv-drop-line").absolute(0.0, y).w_full().h(2.0).radius(1.0).fill(p.bg_accent).a11y_hidden(),
+            );
+        }
         let project_id = match heading {
             SectionHeading::Project { project_id: Some(pid), .. } => Some(pid.clone()),
             _ => None,
@@ -220,6 +312,7 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
             let unread = Rc::clone(&sec.unread);
             let read = Rc::clone(&sec.read);
             let (fold_id, folded) = (sec.id.clone(), sec.collapsed);
+            let pv_move = pv_project.clone();
             hdr = hdr.on_secondary_press(move |s: &mut App, press, tx| {
                 let mut has_base = false;
                 let mut menu = if projectless {
@@ -227,8 +320,22 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
                     Menu::new(t!("navigation.section.noProject")).item(Item::new("new", t!("command.session.new")))
                 } else if project_id.is_some() {
                     has_base = true;
-                    Menu::new(t!("common.moreOptions"))
-                        .item(Item::new("edit", t!("dialog.project.edit.title")))
+                    let mut m = Menu::new(t!("common.moreOptions"));
+                    if let Some((srv, pid)) = &pv_move {
+                        let (up, down) = super::super::project_view::move_flags(s, srv, pid);
+                        let pin_label = if super::super::project_view::pinned(s, srv, pid) {
+                            t!("rune.navigation.project.unpin")
+                        } else {
+                            t!("rune.navigation.project.pin")
+                        };
+                        m = m
+                            .item(Item::new("pv:new", t!("command.session.new")))
+                            .item(Item::new("pv:pin", pin_label))
+                            .item(Item::new("pv:move-up", t!("sidebar.recent.moveUp")).enabled(up))
+                            .item(Item::new("pv:move-down", t!("sidebar.recent.moveDown")).enabled(down))
+                            .separator();
+                    }
+                    m.item(Item::new("edit", t!("dialog.project.edit.title")))
                         .separator()
                         .item(Item::new("close", t!("common.close")))
                 } else {
@@ -254,11 +361,28 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section, options: bo
                     );
                 }
                 let (pid, srv, unread, read, fold_id) = (project_id.clone(), server.clone(), Rc::clone(&unread), Rc::clone(&read), fold_id.clone());
+                let pv_move = pv_move.clone();
                 popup::open(s, menu, press, tx, move |s: &mut App, picked, tx| {
                     let Some(picked) = picked else { return };
                     tx.instant();
                     match picked {
                         "new" => s.start_scratch(crate::start_location::Scratch::New, tx),
+                        "pv:new" => {
+                            if let Some((m_srv, m_pid)) = &pv_move {
+                                super::super::project_view::new_session(s, m_srv, m_pid, tx);
+                            }
+                        }
+                        "pv:pin" => {
+                            if let Some((m_srv, m_pid)) = &pv_move {
+                                super::super::project_view::toggle_pin(s, m_srv, m_pid);
+                            }
+                        }
+                        "pv:move-up" | "pv:move-down" => {
+                            if let Some((m_srv, m_pid)) = &pv_move {
+                                let delta = if picked == "pv:move-up" { -1 } else { 1 };
+                                super::super::project_view::move_project(s, m_srv, m_pid, delta);
+                            }
+                        }
                         "edit" => {
                             if let Some(id) = &pid {
                                 s.open_project_settings(&srv, id, tx);

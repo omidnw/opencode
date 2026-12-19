@@ -271,7 +271,7 @@ pub(super) fn open_session_menu(
         .separator()
         .item(Item::new("pin", if pinned { t!("sidebar.recent.unpin") } else { t!("sidebar.recent.pin") }));
     // Rune-only (`pin_drag.rs`): official Recent's pinned rows offer these (`sidebar.recent.moveUp`).
-    if let Some((at, count)) = super::pin_drag::position(s, server, id).filter(|&(_, count)| count > 1) {
+    if let Some((at, count)) = super::pin_drag::position(s, super::pin_drag::PinScope::Project, server, id).filter(|&(_, count)| count > 1) {
         menu = menu
             .item(Item::new("pin-up", t!("sidebar.recent.moveUp")).enabled(at > 0))
             .item(Item::new("pin-down", t!("sidebar.recent.moveDown")).enabled(at + 1 < count));
@@ -300,8 +300,8 @@ pub(super) fn open_session_menu(
                 let r = PinRef::new(srv.clone(), sid.clone());
                 pins::update(s, |d| if pinned { d.unpin(&r) } else { d.pin(r) });
             }
-            "pin-up" => super::pin_drag::move_by(s, &srv, &sid, -1),
-            "pin-down" => super::pin_drag::move_by(s, &srv, &sid, 1),
+            "pin-up" => super::pin_drag::move_by(s, super::pin_drag::PinScope::Project, &srv, &sid, -1),
+            "pin-down" => super::pin_drag::move_by(s, super::pin_drag::PinScope::Project, &srv, &sid, 1),
             "mute" => crate::session_menu::preferences::update(
                 s,
                 crate::session_menu::preferences::Kind::Muted,

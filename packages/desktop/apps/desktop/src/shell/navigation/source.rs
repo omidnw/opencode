@@ -3,9 +3,7 @@
 
 mod branches;
 
-use std::collections::{BTreeSet, HashMap};
-#[cfg(feature = "perf-monitor")]
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use opencode_kit::model::{Inbox, InternedDir, OptInternedStr, Pending, Project, SessionInfo, SharedStr};
@@ -21,6 +19,12 @@ use crate::tabs::pins::{self, PinItem};
 use crate::{App, Route, TabStatus};
 
 type ProjectStamp = ((u64, u64), (u64, u64), u64);
+
+/// Tracks the window's project state (`sidebar.organize` order and folds included).
+pub(crate) fn project_state_ver(s: &App) -> (u64, u64) {
+    let _ = s.project_state.organize_order.len();
+    (s.project_state.state_id(), s.project_state.state_version())
+}
 
 struct CachedSession {
     projects_stamp: ProjectStamp,
@@ -633,6 +637,7 @@ pub fn collect_input(s: &App) -> ViewInput {
     );
     let mut visited: FxHashSet<ServerKey> = FxHashSet::default();
     let mut next_projects_key: Vec<(ServerKey, ProjectStamp)> = Vec::with_capacity(ordered_keys.len());
+    let mut closed_projects: HashSet<String> = HashSet::default();
 
     for key in &ordered_keys {
         let archived_extra: &[SessionInfo] = archives.get(key).map_or(&[], |a| a.list.as_slice());
@@ -656,6 +661,9 @@ pub fn collect_input(s: &App) -> ViewInput {
                 new_worktree: s.kernel.slots.untracked(&crate::new_worktree::NEW_WORKTREE),
                 projects_stamp, is_active: true,
             };
+            for id in snap.closed {
+                closed_projects.insert(format!("{}\0{id}", here.as_str()));
+            }
             let sc = cache.servers.entry(here.clone()).or_default();
             collect_server(s, &snap, show_subagents, sc, &mut sessions);
             visited.insert(here.clone());
@@ -670,6 +678,9 @@ pub fn collect_input(s: &App) -> ViewInput {
                     running, requests, pending, inboxes, closed, branches, new_worktree,
                     projects_stamp, is_active: false,
                 };
+                for id in closed {
+                    closed_projects.insert(format!("{}\0{id}", key.as_str()));
+                }
                 let sc = cache.servers.entry(key.clone()).or_default();
                 opencode_kit::project::with_project_scope(key.as_str(), || {
                     collect_server(s, &snap, show_subagents, sc, &mut sessions);
@@ -755,7 +766,11 @@ pub fn collect_input(s: &App) -> ViewInput {
         now,
         servers: SharedSlice::from(servers),
         projects,
+        closed_projects: Rc::new(closed_projects),
+        project_order: Rc::new(s.project_state.organize_order.clone()),
+        project_pinned: Rc::new(s.project_state.organize_pinned.clone()),
         collapsed: nav_state.collapsed.share(),
+        expanded_projects: nav_state.expanded_projects.share(),
         subagents,
         user_sections: crate::tabs::sections::state(s)
             .doc

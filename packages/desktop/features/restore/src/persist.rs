@@ -213,6 +213,9 @@ pub(crate) fn restore_stamp(host: &dyn RestoreHost) -> u64 {
     if let Some(order) = host.organize_order() {
         order.hash(&mut h);
     }
+    if let Some(pinned) = host.organize_pinned() {
+        pinned.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -768,5 +771,9 @@ fn organize_json_of(host: &dyn RestoreHost) -> Value {
         .organize_order()
         .map(|o| json!(o))
         .unwrap_or_else(|| json!({}));
-    json!({ "projectsCollapsed": host.organize_collapsed(), "expanded": expanded_map, "order": order })
+    let pinned = host
+        .organize_pinned()
+        .map(|p| json!(p))
+        .unwrap_or_else(|| json!({}));
+    json!({ "projectsCollapsed": host.organize_collapsed(), "expanded": expanded_map, "order": order, "pinned": pinned })
 }
