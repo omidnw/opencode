@@ -19,13 +19,13 @@ use rustc_hash::FxHashMap;
 
 use super::view_model::{Row, Section};
 use crate::App;
-use crate::tabs::pins::{self, PinRef};
+use crate::tabs::pins::{self, PinItem, PinRef};
 use crate::view::sidebar::row_motion::GLIDE;
 
 const MOUSE_SLOP: f32 = 4.0;
 const TOUCH_SLOP: f32 = 8.0;
-/// The gap between rows in the list (`list.rs` `space_above`).
-const GAP: f32 = 2.0;
+/// The gap between vertical pinned rows (`pinned_area.rs`) and list rows (`row.rs` `ROW_GAP`).
+const GAP: f32 = 3.0;
 
 pub(crate) static PIN_DRAG: Slot<PinDrag> = Slot::new();
 pub(crate) static PIN_LIVE: Slot<PinLive> = Slot::new();
@@ -127,23 +127,31 @@ impl PinDrag {
             }
             (Self::Lifted { scope, uid, uids, slots, from, .. }, Event::Move { dy, .. }) => {
                 let (first, last, own) = (slots[0], slots[slots.len() - 1], slots[from]);
-                let min_dy = first[0] - own[0];
-                let max_dy = ((last[0] + last[1]) - (own[0] + own[1])).max(min_dy);
-                let dy = if dy.is_finite() && min_dy.is_finite() && max_dy.is_finite() {
-                    dy.clamp(min_dy, max_dy)
+                let min_dy = f64::from(first[0]) - f64::from(own[0]);
+                let max_dy = ((f64::from(last[0]) + f64::from(last[1])) - (f64::from(own[0]) + f64::from(own[1]))).max(min_dy);
+                let clamped = if dy.is_finite() && min_dy.is_finite() && max_dy.is_finite() {
+                    f64::from(dy).clamp(min_dy, max_dy)
                 } else {
                     0.0
                 };
-                let center = own[0] + own[1] / 2.0 + dy;
-                let to = slots
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, s)| {
-                        let mid = s[0] + s[1] / 2.0;
-                        i != from && (mid < center || (mid == center && i > from))
-                    })
-                    .count();
-                *self = Self::Lifted { scope, uid, uids, slots, from, to, dy };
+                let to = if clamped == 0.0 {
+                    from
+                } else if clamped < 0.0 && clamped <= min_dy {
+                    0
+                } else if clamped > 0.0 && clamped >= max_dy {
+                    slots.len() - 1
+                } else {
+                    let center = f64::from(own[0]) + f64::from(own[1]) / 2.0 + clamped;
+                    slots
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, s)| {
+                            let mid = f64::from(s[0]) + f64::from(s[1]) / 2.0;
+                            (i < from && mid < center) || (i > from && mid <= center)
+                        })
+                        .count()
+                };
+                *self = Self::Lifted { scope, uid, uids, slots, from, to, dy: clamped as f32 };
                 Effect::Redraw
             }
             (Self::Lifted { scope, uid, mut uids, from, to, .. }, Event::Up { cancelled }) => {
@@ -185,11 +193,41 @@ fn pinned_rows_in(sec: &Section) -> Vec<(String, PinRef)> {
         .collect()
 }
 
+/// The contiguous sibling pinned rows in vertical `pinned_area` containing the pin matched by
+/// `target`: either a contiguous run of visible loose sessions (so dragging never slides a row
+/// through a pin group header) or the visible sessions of one pin group. Active sort lifts are
+/// presentation order, so runs follow the displayed item order.
+fn area_rows_for(s: &App, target: impl Fn(&PinRef) -> bool) -> Vec<(String, PinRef)> {
+    let mut run: Vec<PinRef> = Vec::new();
+    let mut in_run = false;
+    for item in super::project_sort::lift_pin_items(s, pins::visible_items(s)) {
+        match item {
+            PinItem::Session(r) => {
+                if !in_run && target(&r) {
+                    in_run = true;
+                }
+                run.push(r);
+            }
+            PinItem::Group(g) => {
+                if in_run {
+                    break;
+                }
+                run.clear();
+                let visible: Vec<PinRef> = pins::visible_in_group(s, &g).into_iter().cloned().collect();
+                if visible.iter().any(&target) {
+                    return visible.into_iter().map(|r| (r.uid(), r)).collect();
+                }
+            }
+        }
+    }
+    if in_run { run.into_iter().map(|r| (r.uid(), r)).collect() } else { Vec::new() }
+}
+
 /// The pinned rows in the visible group holding `uid`: the Pinned strip's rows, or one project's
 /// Pinned rows inside Project View's expanded project.
 fn rows_for_uid(s: &App, scope: PinScope, uid: &str) -> Vec<(String, PinRef)> {
     if scope == PinScope::Strip {
-        return super::project_sort::lifted_refs(s).into_iter().map(|r| (r.uid(), r)).collect();
+        return area_rows_for(s, |r| r.uid() == uid);
     }
     let (_, view) = super::cached_view(s);
     for sec in view.sections.iter() {
@@ -218,7 +256,6 @@ pub(crate) fn attach_drag(row_el: El, scope: PinScope, uid: &str, offset: f32, l
         .offset(0.0, offset);
     if lifted { row_el.raise().offset_motion(rune::Anim::INSTANT) } else { row_el.offset_motion(GLIDE) }
 }
-
 fn write_order(s: &mut App, order: Vec<PinRef>) {
     pins::update(s, |d| d.reorder(&order));
 }
@@ -257,6 +294,11 @@ pub(crate) fn position(s: &App, scope: PinScope, server: &ServerKey, id: &str) -
     Some((at, rows.len()))
 }
 
+/// Pinned session `id`'s place among its contiguous vertical sibling rows in `pinned_area`.
+pub(crate) fn position_in_area(s: &App, server: &ServerKey, id: &str) -> Option<(usize, usize)> {
+    position(s, PinScope::Strip, server, id)
+}
+
 /// Moves pinned session `id` one row up (`-1`) or down (`1`) within its visible pinned group.
 pub(crate) fn move_by(s: &mut App, scope: PinScope, server: &ServerKey, id: &str, delta: isize) {
     let uid = PinRef::new(server.clone(), id.to_owned()).uid();
@@ -265,6 +307,11 @@ pub(crate) fn move_by(s: &mut App, scope: PinScope, server: &ServerKey, id: &str
     let Some(to) = at.checked_add_signed(delta).filter(|&to| to < order.len()) else { return };
     order.swap(at, to);
     write_order(s, order);
+}
+
+/// Moves pinned session `id` one row up (`-1`) or down (`1`) among its `pinned_area` siblings.
+pub(crate) fn move_in_area(s: &mut App, server: &ServerKey, id: &str, delta: isize) {
+    move_by(s, PinScope::Strip, server, id, delta);
 }
 
 /// Records pinned row `uid`'s laid-out rect on `scope` for the next lift.
@@ -319,10 +366,19 @@ pub(crate) fn on_drag(s: &mut App, scope: PinScope, uid: &str, d: &mut Drag, tx:
             s.kernel.slots.get_mut(&PIN_DRAG).step(Event::Down { scope, uid, touch })
         }
         Phase::Move => {
-            if matches!(s.kernel.slots.untracked(&PIN_DRAG), PinDrag::Idle | PinDrag::Dropped { .. }) {
-                return;
-            }
-            let rows = lift_rows(s, scope, uid);
+            let rows = match s.kernel.slots.untracked(&PIN_DRAG) {
+                PinDrag::Idle | PinDrag::Dropped { .. } => return,
+                PinDrag::Pressed { .. } => {
+                    let peer_rows = rows_for_uid(s, scope, uid);
+                    let keep = if scope == PinScope::Strip {
+                        pins::visible_uids(s)
+                    } else {
+                        peer_rows.iter().map(|(u, _)| u.clone()).collect()
+                    };
+                    lift_rows_from(s, scope, peer_rows, &keep)
+                }
+                PinDrag::Lifted { .. } => Vec::new(),
+            };
             s.kernel.slots.get_mut(&PIN_DRAG).step(Event::Move { dx: d.dx, dy: d.dy, rows: &rows })
         }
         Phase::Up => s.kernel.slots.get_mut(&PIN_DRAG).step(Event::Up { cancelled: d.cancelled() }),
@@ -344,17 +400,11 @@ pub(crate) fn on_drag(s: &mut App, scope: PinScope, uid: &str, d: &mut Drag, tx:
     }
 }
 
-/// The visible pinned group's rows with their tops and heights, from their last layout; while
-/// lifted the slots the lift took are used instead, so this only reads layout before the lift.
-fn lift_rows(s: &App, scope: PinScope, uid: &str) -> Vec<(String, [f32; 2])> {
-    if matches!(s.kernel.slots.untracked(&PIN_DRAG), PinDrag::Lifted { .. }) {
-        return Vec::new();
-    }
-    let rows = rows_for_uid(s, scope, uid);
+/// The pinned rows with their tops and heights, from their last layout; retains cached rects for
+/// `keep` so dragging inside one group or run does not evict another group's rects.
+fn lift_rows_from(s: &App, scope: PinScope, rows: Vec<(String, PinRef)>, keep: &[String]) -> Vec<(String, [f32; 2])> {
     let live = s.kernel.slots.untracked(&PIN_LIVE);
     let mut rects = live.rects.borrow_mut();
-    rects.retain(|(row_scope, row_uid), _| *row_scope != scope || rows.iter().any(|(u, _)| u == row_uid));
-    let out: Vec<(String, [f32; 2])> =
-        rows.into_iter().filter_map(|(row_uid, _)| rects.get(&(scope, row_uid.clone())).map(|r| (row_uid, [r[1], r[3]]))).collect();
-    out
+    rects.retain(|(row_scope, row_uid), _| *row_scope != scope || keep.iter().any(|u| u == row_uid));
+    rows.into_iter().filter_map(|(row_uid, _)| rects.get(&(scope, row_uid.clone())).map(|r| (row_uid, [r[1], r[3]]))).collect()
 }

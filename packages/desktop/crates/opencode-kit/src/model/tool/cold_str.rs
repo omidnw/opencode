@@ -39,6 +39,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static ZSTD_OUT_SCRATCH: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static ZSTD_DECOMPRESS_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static PREVIEW_RAW_SCRATCH: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -132,6 +134,7 @@ pub fn release_tls_zstd_contexts() {
             })
             .ok();
         release_tls_buf(&ZSTD_OUT_SCRATCH);
+        release_tls_buf(&ZSTD_DECOMPRESS_SCRATCH);
         release_tls_buf(&PREVIEW_RAW_SCRATCH);
     }
 }
@@ -320,6 +323,33 @@ fn compress_into_scratch(bytes: &[u8], scratch: &mut Vec<u8>) -> Option<usize> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn decompress_into_scratch(data: &[u8], raw_len: usize, scratch: &mut Vec<u8>) -> Option<usize> {
+    scratch.clear();
+    ColdStr::reserve_tls_scratch(scratch, raw_len);
+    let tls = ZSTD_DECOMPRESSOR.try_with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return None;
+        };
+        if slot.is_none() {
+            let Ok(d) = zstd::bulk::Decompressor::new() else {
+                return Some(None);
+            };
+            *slot = Some(d);
+        }
+        let Some(decompressor) = slot.as_mut() else {
+            return Some(None);
+        };
+        Some(decompressor.decompress_to_buffer(data, &mut *scratch).ok())
+    });
+    match tls {
+        Ok(Some(res)) => res,
+        Ok(None) | Err(_) => {
+            zstd::bulk::Decompressor::new().ok()?.decompress_to_buffer(data, scratch).ok()
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn decompress_into_slice(data: &[u8], dst: &mut [u8]) -> Option<usize> {
     let tls = ZSTD_DECOMPRESSOR.try_with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else {
@@ -389,6 +419,38 @@ impl ColdStr {
             let written = compress_into_scratch(bytes, scratch)?;
             Some(f(&scratch[..written]))
         })
+    }
+
+    /// Decompresses `bytes` (expecting exactly `raw_len` bytes) into this thread's bounded
+    /// `ZSTD_DECOMPRESS_SCRATCH` buffer using the cached `ZSTD_DECOMPRESSOR` context, then hands
+    /// the decoded slice to `f` without allocating a per-call decompressor or output `Vec`.
+    /// Isolated from `ZSTD_OUT_SCRATCH` so nested `ColdStr::compress_str` calls inside `f`
+    /// keep their own cached scratch buffer instead of contending and replacing it.
+    /// Oversized buffers above [`Self::MAX_TLS_SCRATCH_CAP`] are freed when `f` returns, and
+    /// re-entrant borrows fall back to a one-off decompressor/buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_zstd_decompressed_tls<R>(
+        bytes: &[u8],
+        raw_len: usize,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        with_tls_scratch(&ZSTD_DECOMPRESS_SCRATCH, |scratch| {
+            let written = decompress_into_scratch(bytes, raw_len, scratch)?;
+            (written == raw_len).then(|| f(&scratch[..written]))
+        })
+    }
+
+    /// Decompresses raw DEFLATE `bytes` (expecting exactly `raw_len` bytes) via `rune_deflate`
+    /// and hands the decoded slice to `f`, avoiding persistent TLS scratch retention in grow-only
+    /// `wasm32` linear memory.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn with_zstd_decompressed_tls<R>(
+        bytes: &[u8],
+        raw_len: usize,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        let out = rune_deflate::decompress_raw_limit(bytes, raw_len).ok()?;
+        (out.len() == raw_len).then(|| f(&out))
     }
 
     #[inline]
@@ -479,6 +541,18 @@ impl ColdStr {
             Self::Empty => Some(""),
             Self::Plain(s) | Self::Incompressible(s) => Some(s),
             Self::Compressed { .. } => None,
+        }
+    }
+
+    /// Returns `(discriminant, raw_len, bytes)` of the in-memory representation for zero-allocation,
+    /// zero-decompression hashing; any storage-state transition changes the discriminant.
+    #[inline]
+    pub(crate) fn raw_hash_parts(&self) -> (u8, usize, &[u8]) {
+        match self {
+            Self::Empty => (0, 0, &[]),
+            Self::Plain(s) => (1, s.len(), s.as_bytes()),
+            Self::Incompressible(s) => (2, s.len(), s.as_bytes()),
+            Self::Compressed { raw_len, data } => (3, *raw_len as usize, &data[..]),
         }
     }
 

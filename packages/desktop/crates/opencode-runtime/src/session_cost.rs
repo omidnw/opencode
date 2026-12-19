@@ -13,21 +13,21 @@ use rune::Tracked;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::catalog::{Catalog, CatalogEpochs, CostDelta, THRESHOLD};
-use crate::recent_page::{Page, SHRINK_HEADROOM, shrink_sessions_vec};
+use crate::recent_page::{Page, reserve_sessions_for_push, shrink_sessions_vec};
 
 /// Bounded per-cell capacity for UI-thread-shared bump counters across active windows and servers.
 const MAX_TRACKED_CELLS: usize = 128;
 
 /// Per-`Tracked::id(&sessions)` counter of ignored mutation deltas so narrow epochs advance
 /// only on relevant writes and conservatively advance on any un-instrumented write.
-struct BumpCounter(RefCell<VecDeque<(u64, u64, u64)>>);
+pub struct BumpCounter(RefCell<VecDeque<(u64, u64, u64)>>);
 
 impl BumpCounter {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self(RefCell::new(VecDeque::new()))
     }
 
-    fn record(&self, id: u64, before: u64, after: u64) {
+    pub fn record(&self, id: u64, before: u64, after: u64) {
         let delta = after.wrapping_sub(before);
         if delta == 0 {
             return;
@@ -49,7 +49,7 @@ impl BumpCounter {
         }
     }
 
-    fn effective(&self, id: u64, ver: u64) -> (u64, u64) {
+    pub fn effective(&self, id: u64, ver: u64) -> (u64, u64) {
         let stale_pos = {
             let entries = self.0.borrow();
             let Some(pos) = entries.iter().position(|(cid, _, _)| *cid == id) else {
@@ -232,9 +232,7 @@ pub fn apply_children_listed(
     let mut pushed: FxHashMap<SharedStr, usize> = FxHashMap::default();
     let track_pushed = !rest.is_empty();
     let rows = &mut **sessions;
-    if missing > 0 && rows.capacity().saturating_sub(rows.len()) < missing {
-        rows.reserve_exact(missing.saturating_add(SHRINK_HEADROOM));
-    }
+    reserve_sessions_for_push(rows, missing);
     match first_idx {
         Some(idx) => {
             let old = &rows[idx];

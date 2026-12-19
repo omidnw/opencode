@@ -62,17 +62,6 @@ pub(crate) fn lift_pin_items(s: &App, items: Vec<PinItem>) -> Vec<PinItem> {
     rated.into_iter().map(|(_, item)| item).collect()
 }
 
-pub(crate) fn lifted_refs(s: &App) -> Vec<PinRef> {
-    let mut out = Vec::new();
-    for item in lift_pin_items(s, crate::tabs::pins::visible_items(s)) {
-        match item {
-            PinItem::Session(r) => out.push(r),
-            PinItem::Group(g) => out.extend(crate::tabs::pins::visible_in_group(s, &g).into_iter().cloned()),
-        }
-    }
-    out
-}
-
 pub(crate) struct ProjectSessions {
     pub(crate) visible: Vec<usize>,
     pub(crate) pinned: Vec<usize>,

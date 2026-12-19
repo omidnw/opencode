@@ -20,11 +20,11 @@ pub(super) fn finish(
 ) -> Section {
     let Spec { id, kind, heading, entries, collapsible: can_collapse, more, pinned } = item;
     // Today can't collapse: at midnight its sessions would slide into a collapsed Yesterday.
-    // Static Project View server/group headers never fold.
+    // Static Project View server/group headers never fold; Hidden starts folded.
     let collapsible = can_collapse
         && heading.is_some()
         && !matches!(heading, Some(SectionHeading::Date(DateSection::Today)));
-    let collapsed = collapsible && input.collapsed.contains(&id);
+    let collapsed = collapsible && input.collapsed.contains(&id) != (kind == super::SectionKind::Hidden);
     let selected_key = input.selected.as_deref();
     let vhdr_key = format!("nav-vhdr-{}", id);
     let (mut rows, hidden_mark, hidden_sessions, unread, read, running) = match entries {
